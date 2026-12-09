@@ -6,7 +6,7 @@ use crate::wire::{
 };
 use chrono::Utc;
 use dashmap::DashMap;
-use futures_util::StreamExt;
+use futures_util::{SinkExt, StreamExt};
 use std::collections::HashMap;
 use std::env;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -77,11 +77,23 @@ async fn run_ws_shard(
                     symbols.len(),
                     streams.len()
                 );
-                let (_, mut read) = ws_stream.split();
+                let (mut write, mut read) = ws_stream.split();
 
                 while let Some(msg) = read.next().await {
-                    let Ok(tokio_tungstenite::tungstenite::Message::Text(txt)) = msg else {
-                        continue;
+                    let txt = match msg {
+                        Ok(tokio_tungstenite::tungstenite::Message::Text(t)) => t,
+                        Ok(tokio_tungstenite::tungstenite::Message::Ping(payload)) => {
+                            let _ = write
+                                .send(tokio_tungstenite::tungstenite::Message::Pong(payload))
+                                .await;
+                            continue;
+                        }
+                        Ok(tokio_tungstenite::tungstenite::Message::Close(_)) => break,
+                        Err(e) => {
+                            warn!("⚠️ [watcher_binance#{}] WS read error: {}", shard_id, e);
+                            break;
+                        }
+                        _ => continue,
                     };
                     let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) else {
                         continue;
