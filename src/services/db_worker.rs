@@ -37,16 +37,21 @@ pub async fn run() {
 
     info!("⚡ [ZADBOLT db_worker] Listening on {}", CH_DB_EVENTS);
     loop {
-        let item: Option<(String, String)> = redis::cmd("BRPOP")
+        match redis::cmd("BRPOP")
             .arg(CH_DB_EVENTS)
             .arg(5)
-            .query_async(&mut conn)
+            .query_async::<Option<(String, String)>>(&mut conn)
             .await
-            .unwrap_or(None);
-
-        if let Some((_, payload)) = item {
-            if pg_pool.is_some() {
-                info!("💾 [db_worker] Persisting event: {}", payload);
+        {
+            Ok(Some((_, payload))) => {
+                if pg_pool.is_some() {
+                    info!("💾 [db_worker] Persisting event: {}", payload);
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                warn!("⚠️ [db_worker] Redis BRPOP error: {} (retrying in 500ms)", e);
+                tokio::time::sleep(Duration::from_millis(500)).await;
             }
         }
     }
