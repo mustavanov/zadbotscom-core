@@ -11,13 +11,83 @@ use std::collections::HashMap;
 use std::env;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use tokio::sync::watch;
+use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, error, info, warn};
 
-/// Max symbols per Binance combined WebSocket connection (100 symbols × 3 streams = 300 streams,
-/// safely under Binance's 1,024-stream limit and URL length ceiling).
-const MAX_SYMBOLS_PER_SHARD: usize = 100;
+/// Max symbols per Binance combined WebSocket connection (50 symbols × 3 streams = 150 streams),
+/// matching proven shard sizing and staying well under Binance's 1,024-stream limit.
+const MAX_SYMBOLS_PER_SHARD: usize = 50;
+const SUBSCRIBE_CHUNK_SIZE: usize = 100;
+const SUBSCRIBE_CHUNK_DELAY_MS: u64 = 300;
+const SHARD_STAGGER_MS: u64 = 500;
+const WS_PING_INTERVAL_SECS: u64 = 20;
+const WS_SILENT_TIMEOUT_SECS: u64 = 45;
+const REDIS_BATCH_LIMIT: usize = 256;
+
+enum RedisWrite {
+    Price { key: String, bytes: Vec<u8> },
+    FastDepth { key: String, bytes: Vec<u8> },
+    Kline { channel: String, bytes: Vec<u8> },
+}
+
+async fn run_redis_writer(
+    shard_id: usize,
+    client: redis::Client,
+    mut rx: mpsc::Receiver<RedisWrite>,
+) {
+    let mut conn = match client.get_connection_manager().await {
+        Ok(c) => c,
+        Err(e) => {
+            error!(
+                "❌ [watcher_binance#{}] Redis writer connect failed: {}",
+                shard_id, e
+            );
+            return;
+        }
+    };
+
+    while let Some(first) = rx.recv().await {
+        let mut pipe = redis::pipe();
+        let mut batch_count = 0usize;
+
+        let enqueue = |item: RedisWrite, p: &mut redis::Pipeline| match item {
+            RedisWrite::Price { key, bytes } => {
+                p.set(&key, bytes.clone());
+                p.publish(CH_PRICE_UPDATES, bytes);
+            }
+            RedisWrite::FastDepth { key, bytes } => {
+                p.set(&key, bytes.clone());
+                p.publish(CH_FAST_DEPTH, bytes);
+            }
+            RedisWrite::Kline { channel, bytes } => {
+                p.publish(channel, bytes);
+            }
+        };
+
+        enqueue(first, &mut pipe);
+        batch_count += 1;
+
+        while batch_count < REDIS_BATCH_LIMIT {
+            match rx.try_recv() {
+                Ok(next_item) => {
+                    enqueue(next_item, &mut pipe);
+                    batch_count += 1;
+                }
+                Err(_) => break,
+            }
+        }
+
+        if let Err(e) = pipe.query_async::<()>(&mut conn).await {
+            warn!(
+                "⚠️ [watcher_binance#{}] Redis pipeline flush error (batch={}): {}",
+                shard_id, batch_count, e
+            );
+        }
+    }
+}
 
 fn normalize_symbols(raw: &[String]) -> Vec<String> {
     let mut out: Vec<String> = raw
@@ -39,6 +109,7 @@ fn env_fallback_symbols() -> Vec<String> {
 
 async fn run_ws_shard(
     shard_id: usize,
+    startup_delay_ms: u64,
     symbols: Vec<String>,
     client: redis::Client,
     price_counter: Arc<AtomicU64>,
@@ -46,192 +117,297 @@ async fn run_ws_shard(
     kline_counter: Arc<AtomicU64>,
     latest_prices: Arc<DashMap<String, f64>>,
 ) {
+    if symbols.is_empty() {
+        return;
+    }
+    if startup_delay_ms > 0 {
+        tokio::time::sleep(Duration::from_millis(startup_delay_ms)).await;
+    }
+
     let mut streams: Vec<String> = Vec::with_capacity(symbols.len() * 3);
     for s in &symbols {
         streams.push(format!("{}usdt@bookTicker", s));
-        streams.push(format!("{}usdt@depth20@100ms", s));
+        streams.push(format!("{}usdt@depth20", s));
         streams.push(format!("{}usdt@kline_1m", s));
     }
+    // Short bootstrap URL (avoids multi-KB query strings), then SUBSCRIBE remaining streams in chunks of 100
+    let bootstrap_stream = streams[0].clone();
     let ws_url = format!(
         "wss://stream.binance.com:9443/stream?streams={}",
-        streams.join("/")
+        bootstrap_stream
     );
+    let subscribe_streams: Vec<String> = streams[1..].to_vec();
 
-    let mut conn = match client.get_connection_manager().await {
-        Ok(c) => c,
-        Err(e) => {
-            error!("❌ [watcher_binance#{}] Redis connect failed: {}", shard_id, e);
-            return;
-        }
-    };
+    let (redis_tx, redis_rx) = mpsc::channel::<RedisWrite>(8192);
+    let _writer_handle = tokio::spawn(run_redis_writer(shard_id, client.clone(), redis_rx));
 
     let mut last_depth_ms: HashMap<String, i64> = HashMap::new();
     let kline_channel = format!("{}binance", CH_KLINES_1M_PREFIX);
+    let mut backoff_secs: u64 = 1;
 
     loop {
         match connect_async(&ws_url).await {
             Ok((ws_stream, _)) => {
+                let connected_at = Instant::now();
+                let mut last_rx = Instant::now();
+                let (mut write, mut read) = ws_stream.split();
+
+                // Subscribe remaining streams in chunks of 100 with 300ms spacing (< 5 incoming msgs/sec)
+                let mut sub_ok = true;
+                for (i, chunk) in subscribe_streams.chunks(SUBSCRIBE_CHUNK_SIZE).enumerate() {
+                    let sub_msg = serde_json::json!({
+                        "method": "SUBSCRIBE",
+                        "params": chunk,
+                        "id": i + 1
+                    });
+                    if let Err(e) = write.send(Message::Text(sub_msg.to_string())).await {
+                        warn!(
+                            "⚠️ [watcher_binance#{}] SUBSCRIBE chunk {} failed: {}",
+                            shard_id,
+                            i + 1,
+                            e
+                        );
+                        sub_ok = false;
+                        break;
+                    }
+                    if subscribe_streams.len() > SUBSCRIBE_CHUNK_SIZE {
+                        tokio::time::sleep(Duration::from_millis(SUBSCRIBE_CHUNK_DELAY_MS)).await;
+                    }
+                }
+                if !sub_ok {
+                    tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+                    backoff_secs = (backoff_secs * 2).min(5);
+                    continue;
+                }
+
                 info!(
                     "✅ [watcher_binance#{}] Connected ({} symbols / {} streams)",
                     shard_id,
                     symbols.len(),
                     streams.len()
                 );
-                let (mut write, mut read) = ws_stream.split();
+                let mut ping_interval =
+                    tokio::time::interval(Duration::from_secs(WS_PING_INTERVAL_SECS));
+                ping_interval.tick().await; // consume immediate tick
 
-                while let Some(msg) = read.next().await {
-                    let txt = match msg {
-                        Ok(tokio_tungstenite::tungstenite::Message::Text(t)) => t,
-                        Ok(tokio_tungstenite::tungstenite::Message::Ping(payload)) => {
-                            let _ = write
-                                .send(tokio_tungstenite::tungstenite::Message::Pong(payload))
-                                .await;
-                            continue;
-                        }
-                        Ok(tokio_tungstenite::tungstenite::Message::Close(_)) => break,
-                        Err(e) => {
-                            warn!("⚠️ [watcher_binance#{}] WS read error: {}", shard_id, e);
-                            break;
-                        }
-                        _ => continue,
-                    };
-                    let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) else {
-                        continue;
-                    };
-                    let stream_name = v["stream"].as_str().unwrap_or("");
-                    let data = &v["data"];
-
-                    if stream_name.ends_with("@bookTicker") {
-                        let sym = stream_name
-                            .split("usdt@")
-                            .next()
-                            .unwrap_or("")
-                            .to_uppercase();
-                        let bid = data["b"]
-                            .as_str()
-                            .and_then(|s| s.parse::<f64>().ok())
-                            .unwrap_or(0.0);
-                        let ask = data["a"]
-                            .as_str()
-                            .and_then(|s| s.parse::<f64>().ok())
-                            .unwrap_or(0.0);
-                        if bid > 0.0 && ask > 0.0 {
-                            latest_prices.insert(sym.clone(), (bid + ask) * 0.5);
-                            price_counter.fetch_add(1, Ordering::Relaxed);
-                            let tick = PriceTick {
-                                v: WIRE_VERSION,
-                                exchange: "binance".to_string(),
-                                symbol: sym.clone(),
-                                ts_ms: Utc::now().timestamp_millis(),
-                                bid,
-                                ask,
-                            };
-                            if let Ok(bytes) = encode_bin(&tick) {
-                                let pkey = key_price("binance", &sym);
-                                let mut pipe = redis::pipe();
-                                pipe.set(&pkey, bytes.clone());
-                                pipe.publish(CH_PRICE_UPDATES, bytes);
-                                let _: Result<(), _> = pipe.query_async(&mut conn).await;
+                loop {
+                    tokio::select! {
+                        _ = ping_interval.tick() => {
+                            if last_rx.elapsed() > Duration::from_secs(WS_SILENT_TIMEOUT_SECS) {
+                                warn!(
+                                    "⚠️ [watcher_binance#{}] No WS traffic for {}s (uptime={}s). Reconnecting...",
+                                    shard_id,
+                                    last_rx.elapsed().as_secs(),
+                                    connected_at.elapsed().as_secs()
+                                );
+                                break;
+                            }
+                            if let Err(e) = write.send(Message::Ping(Vec::new())).await {
+                                warn!(
+                                    "⚠️ [watcher_binance#{}] Proactive Ping failed after {}s: {}",
+                                    shard_id,
+                                    connected_at.elapsed().as_secs(),
+                                    e
+                                );
+                                break;
                             }
                         }
-                    } else if stream_name.contains("@depth20") {
-                        let sym = stream_name
-                            .split("usdt@")
-                            .next()
-                            .unwrap_or("")
-                            .to_uppercase();
-                        let now_ms = Utc::now().timestamp_millis();
-                        if now_ms - *last_depth_ms.get(&sym).unwrap_or(&0) < 500 {
-                            continue;
-                        }
-                        let parse_side =
-                            |arr: Option<&Vec<serde_json::Value>>| -> Vec<(f64, f64)> {
-                                arr.map(|list| {
-                                    list.iter()
-                                        .filter_map(|lvl| {
-                                            let a = lvl.as_array()?;
-                                            let p = a.first()?.as_str()?.parse::<f64>().ok()?;
-                                            let q = a.get(1)?.as_str()?.parse::<f64>().ok()?;
-                                            Some((p, q))
+                        msg_opt = read.next() => {
+                            let Some(msg) = msg_opt else {
+                                warn!(
+                                    "⚠️ [watcher_binance#{}] WS stream closed by peer after {}s",
+                                    shard_id,
+                                    connected_at.elapsed().as_secs()
+                                );
+                                break;
+                            };
+                            last_rx = Instant::now();
+                            let txt = match msg {
+                                Ok(Message::Text(t)) => t,
+                                Ok(Message::Ping(payload)) => {
+                                    if let Err(e) = write.send(Message::Pong(payload)).await {
+                                        warn!(
+                                            "⚠️ [watcher_binance#{}] Pong send failed after {}s: {}",
+                                            shard_id,
+                                            connected_at.elapsed().as_secs(),
+                                            e
+                                        );
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                Ok(Message::Pong(_)) => continue,
+                                Ok(Message::Close(frame)) => {
+                                    warn!(
+                                        "⚠️ [watcher_binance#{}] WS Close frame after {}s: {:?}",
+                                        shard_id,
+                                        connected_at.elapsed().as_secs(),
+                                        frame
+                                    );
+                                    break;
+                                }
+                                Err(e) => {
+                                    warn!(
+                                        "⚠️ [watcher_binance#{}] WS read error after {}s: {}",
+                                        shard_id,
+                                        connected_at.elapsed().as_secs(),
+                                        e
+                                    );
+                                    break;
+                                }
+                                _ => continue,
+                            };
+
+                            let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) else {
+                                continue;
+                            };
+                            if let Some(err_obj) = v.get("error") {
+                                warn!("⚠️ [watcher_binance#{}] Binance SUBSCRIBE error: {}", shard_id, err_obj);
+                                continue;
+                            }
+                            let stream_name = v["stream"].as_str().unwrap_or("");
+                            let data = &v["data"];
+
+                            if stream_name.ends_with("@bookTicker") {
+                                let sym = stream_name
+                                    .split("usdt@")
+                                    .next()
+                                    .unwrap_or("")
+                                    .to_uppercase();
+                                let bid = data["b"]
+                                    .as_str()
+                                    .and_then(|s| s.parse::<f64>().ok())
+                                    .unwrap_or(0.0);
+                                let ask = data["a"]
+                                    .as_str()
+                                    .and_then(|s| s.parse::<f64>().ok())
+                                    .unwrap_or(0.0);
+                                if bid > 0.0 && ask > 0.0 {
+                                    latest_prices.insert(sym.clone(), (bid + ask) * 0.5);
+                                    price_counter.fetch_add(1, Ordering::Relaxed);
+                                    let tick = PriceTick {
+                                        v: WIRE_VERSION,
+                                        exchange: "binance".to_string(),
+                                        symbol: sym.clone(),
+                                        ts_ms: Utc::now().timestamp_millis(),
+                                        bid,
+                                        ask,
+                                    };
+                                    if let Ok(bytes) = encode_bin(&tick) {
+                                        let _ = redis_tx.try_send(RedisWrite::Price {
+                                            key: key_price("binance", &sym),
+                                            bytes,
+                                        });
+                                    }
+                                }
+                            } else if stream_name.contains("@depth20") {
+                                let sym = stream_name
+                                    .split("usdt@")
+                                    .next()
+                                    .unwrap_or("")
+                                    .to_uppercase();
+                                let now_ms = Utc::now().timestamp_millis();
+                                if now_ms - *last_depth_ms.get(&sym).unwrap_or(&0) < 500 {
+                                    continue;
+                                }
+                                let parse_side =
+                                    |arr: Option<&Vec<serde_json::Value>>| -> Vec<(f64, f64)> {
+                                        arr.map(|list| {
+                                            list.iter()
+                                                .filter_map(|lvl| {
+                                                    let a = lvl.as_array()?;
+                                                    let p = a.first()?.as_str()?.parse::<f64>().ok()?;
+                                                    let q = a.get(1)?.as_str()?.parse::<f64>().ok()?;
+                                                    Some((p, q))
+                                                })
+                                                .collect()
                                         })
-                                        .collect()
-                                })
-                                .unwrap_or_default()
-                            };
-                        let bids = parse_side(data["bids"].as_array());
-                        let asks = parse_side(data["asks"].as_array());
-                        if let Some(ft) = compute_fast_depth_tick("binance", &sym, &bids, &asks) {
-                            last_depth_ms.insert(sym.clone(), now_ms);
-                            depth_counter.fetch_add(1, Ordering::Relaxed);
-                            if let Ok(bytes) = encode_bin(&ft) {
-                                let fkey = key_fast_depth("binance", &sym);
-                                let mut pipe = redis::pipe();
-                                pipe.set(&fkey, bytes.clone());
-                                pipe.publish(CH_FAST_DEPTH, bytes);
-                                let _: Result<(), _> = pipe.query_async(&mut conn).await;
+                                        .unwrap_or_default()
+                                    };
+                                let bids = parse_side(data["bids"].as_array());
+                                let asks = parse_side(data["asks"].as_array());
+                                if let Some(ft) = compute_fast_depth_tick("binance", &sym, &bids, &asks) {
+                                    last_depth_ms.insert(sym.clone(), now_ms);
+                                    depth_counter.fetch_add(1, Ordering::Relaxed);
+                                    if let Ok(bytes) = encode_bin(&ft) {
+                                        let _ = redis_tx.try_send(RedisWrite::FastDepth {
+                                            key: key_fast_depth("binance", &sym),
+                                            bytes,
+                                        });
+                                    }
+                                }
+                            } else if stream_name.ends_with("@kline_1m") {
+                                let k = &data["k"];
+                                let is_closed = k["x"].as_bool().unwrap_or(false);
+                                if !is_closed {
+                                    continue;
+                                }
+                                let sym = stream_name
+                                    .split("usdt@")
+                                    .next()
+                                    .unwrap_or("")
+                                    .to_uppercase();
+                                let parse_f = |field: &str| {
+                                    k[field]
+                                        .as_str()
+                                        .and_then(|s| s.parse::<f64>().ok())
+                                        .unwrap_or(0.0)
+                                };
+                                let total_vol = parse_f("v");
+                                let taker_buy = parse_f("V");
+                                let bar = KlineBar {
+                                    period: k["t"].as_i64().unwrap_or(0) / 1000,
+                                    open: parse_f("o"),
+                                    high: parse_f("h"),
+                                    low: parse_f("l"),
+                                    close: parse_f("c"),
+                                    volume: total_vol,
+                                    taker_buy_vol: taker_buy,
+                                    taker_sell_vol: (total_vol - taker_buy).max(0.0),
+                                };
+                                let ev = KlineClosedEvent {
+                                    v: WIRE_VERSION,
+                                    exchange: "binance".to_string(),
+                                    symbol: sym.clone(),
+                                    tf: TimeframeId::M1,
+                                    bar,
+                                    is_closed: true,
+                                };
+                                if let Ok(bytes) = encode_bin(&ev) {
+                                    let _ = redis_tx
+                                        .send(RedisWrite::Kline {
+                                            channel: kline_channel.clone(),
+                                            bytes,
+                                        })
+                                        .await;
+                                    kline_counter.fetch_add(1, Ordering::Relaxed);
+                                    debug!(
+                                        "🕯️ [watcher_binance] 1m CLOSED binance:{} | close={:.4} vol={:.2} (buy={:.2} sell={:.2})",
+                                        sym, bar.close, bar.volume, bar.taker_buy_vol, bar.taker_sell_vol
+                                    );
+                                }
                             }
-                        }
-                    } else if stream_name.ends_with("@kline_1m") {
-                        let k = &data["k"];
-                        let is_closed = k["x"].as_bool().unwrap_or(false);
-                        if !is_closed {
-                            continue;
-                        }
-                        let sym = stream_name
-                            .split("usdt@")
-                            .next()
-                            .unwrap_or("")
-                            .to_uppercase();
-                        let parse_f = |field: &str| {
-                            k[field]
-                                .as_str()
-                                .and_then(|s| s.parse::<f64>().ok())
-                                .unwrap_or(0.0)
-                        };
-                        let total_vol = parse_f("v");
-                        let taker_buy = parse_f("V");
-                        let bar = KlineBar {
-                            period: k["t"].as_i64().unwrap_or(0) / 1000,
-                            open: parse_f("o"),
-                            high: parse_f("h"),
-                            low: parse_f("l"),
-                            close: parse_f("c"),
-                            volume: total_vol,
-                            taker_buy_vol: taker_buy,
-                            taker_sell_vol: (total_vol - taker_buy).max(0.0),
-                        };
-                        let ev = KlineClosedEvent {
-                            v: WIRE_VERSION,
-                            exchange: "binance".to_string(),
-                            symbol: sym.clone(),
-                            tf: TimeframeId::M1,
-                            bar,
-                            is_closed: true,
-                        };
-                        if let Ok(bytes) = encode_bin(&ev) {
-                            let _: Result<(), _> = redis::cmd("PUBLISH")
-                                .arg(&kline_channel)
-                                .arg(bytes)
-                                .query_async(&mut conn)
-                                .await;
-                            kline_counter.fetch_add(1, Ordering::Relaxed);
-                            debug!(
-                                "🕯️ [watcher_binance] 1m CLOSED binance:{} | close={:.4} vol={:.2} (buy={:.2} sell={:.2})",
-                                sym, bar.close, bar.volume, bar.taker_buy_vol, bar.taker_sell_vol
-                            );
                         }
                     }
                 }
-                warn!("⚠️ [watcher_binance#{}] WS stream ended. Reconnecting in 2s...", shard_id);
+
+                if connected_at.elapsed() >= Duration::from_secs(10) {
+                    backoff_secs = 1;
+                }
+                warn!(
+                    "⚠️ [watcher_binance#{}] Reconnecting in {}s...",
+                    shard_id, backoff_secs
+                );
             }
             Err(e) => {
                 error!(
-                    "❌ [watcher_binance#{}] WS connect failed: {}. Retrying in 3s...",
-                    shard_id, e
+                    "❌ [watcher_binance#{}] WS connect failed: {}. Retrying in {}s...",
+                    shard_id, e, backoff_secs
                 );
             }
         }
-        tokio::time::sleep(tokio::time::Duration::from_secs(3)).await;
+        tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+        backoff_secs = (backoff_secs * 2).min(5);
     }
 }
 
@@ -408,6 +584,7 @@ pub async fn run() {
             for (idx, chunk) in shards.into_iter().enumerate() {
                 shard_handles.push(tokio::spawn(run_ws_shard(
                     idx + 1,
+                    (idx as u64) * SHARD_STAGGER_MS,
                     chunk,
                     client.clone(),
                     price_counter.clone(),
