@@ -13,7 +13,7 @@ use crate::workflow::exec_ir::{
 };
 use crate::workflow::ir::{Combinator, CompareOp, CompiledOperand, CompiledRule, MarketField, ValueRef};
 use crate::workflow::math_ast::MathAst;
-use dashmap::DashMap;
+use dashmap::{DashMap, DashSet};
 use futures_util::StreamExt;
 use redis::AsyncCommands;
 use std::collections::HashMap;
@@ -860,6 +860,7 @@ async fn handle_fill_event(
     fill: FillEvent,
     bots: &DashMap<String, CompiledBotExec>,
     market: &DashMap<String, MarketSnap>,
+    active_trade_symbols: &DashSet<String>,
     redis_conn: &mut redis::aio::ConnectionManager,
 ) {
     let mapping: Option<String> = redis_conn
@@ -968,6 +969,9 @@ async fn handle_fill_event(
                             format!("{}:{}", bot_id, trade_id),
                         )
                         .await;
+                    active_trade_symbols.insert(
+                        trade.symbol.to_uppercase().trim_end_matches("USDT").to_string(),
+                    );
                 }
 
                 let signal_ts_ms: i64 = parts.get(3).and_then(|s| s.parse().ok()).unwrap_or(0);
@@ -1274,13 +1278,19 @@ async fn check_open_trades_for_symbol(
     closed_tf: Option<TimeframeId>,
     bots: &DashMap<String, CompiledBotExec>,
     market: &DashMap<String, MarketSnap>,
+    active_trade_symbols: &DashSet<String>,
     redis_conn: &mut redis::aio::ConnectionManager,
 ) {
+    // O(1) zero-Redis fast path: skip SMEMBERS on 1,700+ ticks/sec when no trade is open on `sym`.
+    if !active_trade_symbols.contains(sym) {
+        return;
+    }
     let members: Vec<String> = redis_conn
         .smembers(key_live_trades_by_sym(sym))
         .await
         .unwrap_or_default();
     if members.is_empty() {
+        active_trade_symbols.remove(sym);
         return;
     }
     let Some(snap_ref) = market.get(sym) else {
@@ -1887,6 +1897,31 @@ async fn rearm_open_trades_for_bots(
     }
 }
 
+async fn hydrate_active_trade_symbols(
+    redis_conn: &mut redis::aio::ConnectionManager,
+    bots: &DashMap<String, CompiledBotExec>,
+    active_trade_symbols: &DashSet<String>,
+) {
+    let bot_ids: Vec<String> = bots.iter().map(|e| e.key().clone()).collect();
+    for bot_id in bot_ids {
+        let Ok(raw_trades) = redis_conn
+            .hgetall::<_, HashMap<String, Vec<u8>>>(key_live_trades(&bot_id))
+            .await
+        else {
+            continue;
+        };
+        for (_, tbytes) in raw_trades {
+            if let Ok(trade) = decode_bin::<LiveTrade>(&tbytes) {
+                if trade.status == "OPEN" {
+                    active_trade_symbols.insert(
+                        trade.symbol.to_uppercase().trim_end_matches("USDT").to_string(),
+                    );
+                }
+            }
+        }
+    }
+}
+
 pub async fn run() {
     let redis_url = env::var("REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379/0".to_string());
     let client = redis::Client::open(redis_url.as_str()).expect("Invalid REDIS_URL");
@@ -1897,11 +1932,14 @@ pub async fn run() {
 
     let bots: Arc<DashMap<String, CompiledBotExec>> = Arc::new(DashMap::new());
     let market: Arc<DashMap<String, MarketSnap>> = Arc::new(DashMap::new());
+    let active_trade_symbols: Arc<DashSet<String>> = Arc::new(DashSet::new());
     load_all_bot_execs(&mut cmd_conn, &bots).await;
+    hydrate_active_trade_symbols(&mut cmd_conn, &bots, &active_trade_symbols).await;
 
     info!(
-        "⚡ [ZADBOLT executor] Pure-Redis Strategy Brain ready | bots={}",
-        bots.len()
+        "⚡ [ZADBOLT executor] Pure-Redis Strategy Brain ready | bots={} | active_trade_symbols={}",
+        bots.len(),
+        active_trade_symbols.len()
     );
 
     // Durable Redis Stream consumer for FillEvents (`zb:xstream:exec:fills`) — zero missed fills on restart.
@@ -1911,6 +1949,7 @@ pub async fn run() {
         let mut ack_conn = cmd_conn.clone();
         let bots_f = Arc::clone(&bots);
         let market_f = Arc::clone(&market);
+        let active_syms_f = Arc::clone(&active_trade_symbols);
         tokio::spawn(async move {
             const GRP: &str = "executors";
             const CONSUMER: &str = "executor_1";
@@ -1947,7 +1986,14 @@ pub async fn run() {
                         for (entry_id, bytes) in entries {
                             if let Ok(fill) = decode_bin::<FillEvent>(&bytes) {
                                 if fill.v == WIRE_VERSION {
-                                    handle_fill_event(fill, &bots_f, &market_f, &mut ack_conn).await;
+                                    handle_fill_event(
+                                        fill,
+                                        &bots_f,
+                                        &market_f,
+                                        &active_syms_f,
+                                        &mut ack_conn,
+                                    )
+                                    .await;
                                 }
                             }
                             acked.push(entry_id);
@@ -2010,6 +2056,7 @@ pub async fn run() {
 
             if ch == CH_BOTS_EXEC_UPDATED {
                 load_all_bot_execs(&mut cmd_conn, &bots).await;
+                hydrate_active_trade_symbols(&mut cmd_conn, &bots, &active_trade_symbols).await;
                 rearm_open_trades_for_bots(&bots, &market, &mut cmd_conn).await;
                 continue;
             }
@@ -2034,7 +2081,15 @@ pub async fn run() {
                     entry.bid = tick.bid;
                     entry.ask = tick.ask;
                     drop(entry);
-                    check_open_trades_for_symbol(&sym, None, &bots, &market, &mut cmd_conn).await;
+                    check_open_trades_for_symbol(
+                        &sym,
+                        None,
+                        &bots,
+                        &market,
+                        &active_trade_symbols,
+                        &mut cmd_conn,
+                    )
+                    .await;
                 }
                 continue;
             }
@@ -2045,7 +2100,15 @@ pub async fn run() {
                     entry.price = ev.bar.close;
                     entry.klines.insert(ev.tf, ev.bar);
                     drop(entry);
-                    check_open_trades_for_symbol(&sym, Some(ev.tf), &bots, &market, &mut cmd_conn).await;
+                    check_open_trades_for_symbol(
+                        &sym,
+                        Some(ev.tf),
+                        &bots,
+                        &market,
+                        &active_trade_symbols,
+                        &mut cmd_conn,
+                    )
+                    .await;
                 }
                 continue;
             }
@@ -2059,7 +2122,15 @@ pub async fn run() {
                         entry.prev_frames.insert(tf, prev);
                     }
                     drop(entry);
-                    check_open_trades_for_symbol(&sym, Some(tf), &bots, &market, &mut cmd_conn).await;
+                    check_open_trades_for_symbol(
+                        &sym,
+                        Some(tf),
+                        &bots,
+                        &market,
+                        &active_trade_symbols,
+                        &mut cmd_conn,
+                    )
+                    .await;
                 }
             }
         }
