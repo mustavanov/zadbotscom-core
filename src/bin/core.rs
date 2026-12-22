@@ -5,20 +5,24 @@ use tracing::{info, warn, Level};
 use tracing_subscriber::FmtSubscriber;
 
 /// Unified all-in-one runner for ZADBOLT Core Engine.
-/// Runs `watcher_binance`, `workflow_runner`, `executor`, `account_watcher`,
-/// `transporter`, and `db_worker` inside one Tokio runtime.
+/// Runs `watcher_binance`, `workflow_parser`, `scanner`, `executor`,
+/// `account_watcher`, `transporter`, and `db_worker` inside one Tokio runtime.
 ///
-/// Filter services optionally via CLI (`--only watcher_binance,workflow_runner,executor`)
-/// or env (`ZADBOLT_SERVICES=watcher_binance,workflow_runner,executor`).
+/// Filter services optionally via CLI (`--only watcher_binance,workflow_parser,scanner`)
+/// or env (`ZADBOLT_SERVICES=watcher_binance,workflow_parser,scanner`).
 #[tokio::main]
 async fn main() {
     let subscriber = FmtSubscriber::builder().with_max_level(Level::INFO).finish();
     let _ = tracing::subscriber::set_global_default(subscriber);
     dotenv().ok();
+    core_engine::init_tls();
 
     let all = [
         "watcher_binance",
-        "workflow_runner",
+        "filters_sync",
+        "workflow_parser",
+        "scanner",
+        "entry_scanner",
         "executor",
         "account_watcher",
         "transporter",
@@ -37,9 +41,24 @@ async fn main() {
             core_engine::services::watcher_binance::run().await;
         }));
     }
-    if selected.contains("workflow_runner") {
+    if selected.contains("filters_sync") {
         handles.push(tokio::spawn(async {
-            core_engine::services::workflow_runner::run().await;
+            core_engine::services::filters_sync::run().await;
+        }));
+    }
+    if selected.contains("workflow_parser") {
+        handles.push(tokio::spawn(async {
+            core_engine::services::workflow_parser::run().await;
+        }));
+    }
+    if selected.contains("scanner") {
+        handles.push(tokio::spawn(async {
+            core_engine::services::scanner::run().await;
+        }));
+    }
+    if selected.contains("entry_scanner") {
+        handles.push(tokio::spawn(async {
+            core_engine::services::entry_scanner::run().await;
         }));
     }
     if selected.contains("executor") {

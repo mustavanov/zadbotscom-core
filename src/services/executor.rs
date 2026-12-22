@@ -1,47 +1,2163 @@
-use crate::executor::UserActorPool;
-use crate::wire::{decode_bin, ExecutionIntent, CH_EXECUTION_INTENTS, WIRE_VERSION};
+use crate::wire::{
+    decode_bin, encode_bin, key_account_balance, key_bot_wallet, key_close_lock, key_live_trades,
+    key_live_trades_by_sym, xack_ids, xadd_bin, xadd_json, xgroup_ensure, xread_group_bytes,
+    BotSignalIntent, FillEvent, KlineBar, KlineClosedEvent, LiveTrade, PriceTick, SignalTarget,
+    TimeframeFrame, TimeframeId, TransporterCommand, CH_BOTS_EXEC_UPDATED, CH_EXECUTION_INTENTS,
+    CH_FORCE_CLOSE, CH_INDEX_UPDATES, CH_KLINES_CLOSED, CH_PRICE_UPDATES, KEY_BOTS_EXEC,
+    STREAM_DB_EVENTS, STREAM_DB_MAXLEN, STREAM_EXEC_FILLS, STREAM_EXEC_MAXLEN,
+    STREAM_TRANSPORTER_CMD, WIRE_VERSION,
+};
+use crate::workflow::exec_ir::{
+    CandleTriggerLevel, CompiledBotExec, CompiledExitPlan, CompiledOrderSpec, CompiledTakeProfit,
+    ExitCheckTiming, PositionMode, TrailingStopMode, TtlCondition,
+};
+use crate::workflow::ir::{Combinator, CompareOp, CompiledOperand, CompiledRule, MarketField, ValueRef};
+use crate::workflow::math_ast::MathAst;
+use dashmap::DashMap;
 use futures_util::StreamExt;
+use redis::AsyncCommands;
+use std::collections::HashMap;
 use std::env;
+use std::sync::Arc;
+use std::time::Duration;
 use tracing::{error, info, warn};
+
+const KEY_CID_MAP: &str = "zb:cid:map";
+
+/// Atomic per-bot wallet reservation Lua script:
+/// Checks:
+///   1) bot used_usdt + reserved_usdt + size <= max_capital_cap_usdt
+///   2) bot open:<SYMBOL> < max_concurrent_per_token
+///   3) account free USDT >= size (safety floor, only if account balance has been synced)
+/// If all pass, atomically increments reserved_usdt & open:<SYMBOL>.
+const LUA_RESERVE_BOT_BUDGET: &str = r#"
+local bot_key = KEYS[1]
+local acc_key = KEYS[2]
+local size = tonumber(ARGV[1])
+local max_cap = tonumber(ARGV[2])
+local sym_field = ARGV[3]
+local max_conc = tonumber(ARGV[4])
+
+local used = tonumber(redis.call('HGET', bot_key, 'used_usdt') or '0')
+local reserved = tonumber(redis.call('HGET', bot_key, 'reserved_usdt') or '0')
+local open_sym = tonumber(redis.call('HGET', bot_key, sym_field) or '0')
+
+if (used + reserved + size) > (max_cap + 0.0001) then
+  return {0, 'MAX_CAPITAL_CAP'}
+end
+if open_sym >= max_conc then
+  return {0, 'MAX_CONCURRENT_TOKEN'}
+end
+
+local acc_usdt_raw = redis.call('HGET', acc_key, 'USDT')
+if acc_usdt_raw then
+  local acc_usdt = tonumber(acc_usdt_raw)
+  if acc_usdt < size then
+    return {0, 'INSUFFICIENT_ACCOUNT_USDT'}
+  end
+end
+
+redis.call('HINCRBYFLOAT', bot_key, 'reserved_usdt', size)
+redis.call('HINCRBY', bot_key, sym_field, 1)
+return {1, 'OK'}
+"#;
+
+/// Atomic Redis Lua per-bot budget reservation for MERGE_AVERAGE DCA scale-ins
+/// (enforces `max_capital_cap_usdt` and account floor without incrementing `open:<sym>`).
+const LUA_RESERVE_DCA_BUDGET: &str = r#"
+local bot_key = KEYS[1]
+local acct_key = KEYS[2]
+local size_usdt = tonumber(ARGV[1])
+local cap_usdt = tonumber(ARGV[2])
+
+local used = tonumber(redis.call('HGET', bot_key, 'used_usdt') or '0')
+local reserved = tonumber(redis.call('HGET', bot_key, 'reserved_usdt') or '0')
+if (used + reserved + size_usdt) > cap_usdt then
+  return {0, 'BOT_CAPITAL_CAP_REACHED'}
+end
+
+local acct_free = redis.call('HGET', acct_key, 'USDT')
+if acct_free and tonumber(acct_free) < size_usdt then
+  return {0, 'EXCHANGE_USDT_INSUFFICIENT'}
+end
+
+redis.call('HINCRBYFLOAT', bot_key, 'reserved_usdt', size_usdt)
+return {1, 'OK'}
+"#;
+
+/// Pure weighted-average position merge for `PositionMode::MergeAverage` DCA fills.
+pub fn apply_blended_dca_fill(
+    trade: &mut LiveTrade,
+    fill_price: f64,
+    gross_qty: f64,
+    net_qty: f64,
+    fee_usdt: f64,
+) {
+    if net_qty <= 0.0 || fill_price <= 0.0 {
+        return;
+    }
+    let old_cost = trade.entry_price * trade.net_qty;
+    let add_cost = fill_price * net_qty;
+    let total_net = trade.net_qty + net_qty;
+    if total_net > 0.0 {
+        trade.entry_price = (old_cost + add_cost) / total_net;
+    }
+    trade.gross_qty += gross_qty;
+    trade.net_qty = total_net;
+    trade.remaining_qty += net_qty;
+    trade.notional_usdt += add_cost;
+    trade.fee_usdt += fee_usdt;
+}
+
+#[derive(Default, Clone)]
+pub struct MarketSnap {
+    price: f64,
+    bid: f64,
+    ask: f64,
+    klines: HashMap<TimeframeId, KlineBar>,
+    frames: HashMap<TimeframeId, TimeframeFrame>,
+    prev_frames: HashMap<TimeframeId, TimeframeFrame>,
+}
+
+impl MarketSnap {
+    fn spread_pct(&self) -> f64 {
+        if self.bid > 0.0 && self.ask >= self.bid {
+            ((self.ask - self.bid) / self.bid) * 100.0
+        } else {
+            0.0
+        }
+    }
+
+    fn resolve_ref(&self, vref: &ValueRef, base_price: f64, prev: bool) -> Option<f64> {
+        match vref {
+            ValueRef::Market(mf) => match mf {
+                MarketField::Price | MarketField::Close => Some(base_price),
+                MarketField::Bid => Some(self.bid),
+                MarketField::Ask => Some(self.ask),
+                MarketField::SpreadPct => Some(self.spread_pct()),
+                _ => None,
+            },
+            ValueRef::Indicator { tf, slot_idx } => {
+                let map = if prev { &self.prev_frames } else { &self.frames };
+                let f = map.get(tf)?;
+                f.values.get(*slot_idx).copied().filter(|v| v.is_finite())
+            }
+        }
+    }
+
+    fn eval_math(&self, ast: &MathAst, base_price: f64) -> Option<f64> {
+        ast.eval(base_price, &|vref| self.resolve_ref(vref, base_price, false))
+    }
+
+    fn resolve_operand(&self, op: &CompiledOperand, prev: bool) -> Option<f64> {
+        match op {
+            CompiledOperand::Number(n) => Some(*n),
+            CompiledOperand::Text(s) => s.parse::<f64>().ok(),
+            CompiledOperand::Ref(vref) => self.resolve_ref(vref, self.price, prev),
+            CompiledOperand::Math(ast) => self.eval_math(ast, self.price),
+        }
+    }
+
+    fn eval_rules(&self, combinator: Combinator, rules: &[CompiledRule]) -> bool {
+        if rules.is_empty() {
+            return true;
+        }
+        let check = |r: &CompiledRule| -> bool {
+            let (Some(l), Some(rv)) = (
+                self.resolve_operand(&r.left, false),
+                self.resolve_operand(&r.right, false),
+            ) else {
+                return false;
+            };
+            match r.op {
+                CompareOp::Gt => l > rv,
+                CompareOp::Gte => l >= rv,
+                CompareOp::Lt => l < rv,
+                CompareOp::Lte => l <= rv,
+                CompareOp::Eq => (l - rv).abs() < 1e-9,
+                CompareOp::Neq => (l - rv).abs() >= 1e-9,
+                CompareOp::CrossesAbove => {
+                    let (Some(pl), Some(pr)) = (
+                        self.resolve_operand(&r.left, true),
+                        self.resolve_operand(&r.right, true),
+                    ) else {
+                        return false;
+                    };
+                    pl <= pr && l > rv
+                }
+                CompareOp::CrossesBelow => {
+                    let (Some(pl), Some(pr)) = (
+                        self.resolve_operand(&r.left, true),
+                        self.resolve_operand(&r.right, true),
+                    ) else {
+                        return false;
+                    };
+                    pl >= pr && l < rv
+                }
+                _ => false,
+            }
+        };
+        match combinator {
+            Combinator::And => rules.iter().all(check),
+            Combinator::Or => rules.iter().any(check),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExitDecision {
+    pub reason: String,
+    pub leg: String,
+    pub sell_qty: f64,
+    pub tp_level: Option<u8>,
+}
+
+/// Pure, unit-testable Exit Engine state machine.
+/// Priority order:
+///   1. Hard Stop-Loss (always on live tick)
+///   2. Time-Stop TTL (AlwaysExit or ExitIfUnderwater)
+///   3. Target Sell / Trailing Stop (Fixed, Candles, IndicatorTrail) / Indicator Exit
+pub fn evaluate_exit_decision(
+    trade: &mut LiveTrade,
+    plan: &CompiledExitPlan,
+    snap: &MarketSnap,
+    closed_tf: Option<TimeframeId>,
+    now_sec: i64,
+) -> Option<ExitDecision> {
+    if trade.status != "OPEN" || trade.remaining_qty <= 0.0 || snap.price <= 0.0 {
+        return None;
+    }
+
+    let price = snap.price;
+    if price > trade.peak_price {
+        trade.peak_price = price;
+    }
+
+    // 1. Hard Stop-Loss (highest safety priority — evaluated on every tick)
+    if let Some(sl) = trade.stop_loss_price {
+        if sl > 0.0 && price <= sl {
+            return Some(ExitDecision {
+                reason: format!("STOP_LOSS ({:.6} <= {:.6})", price, sl),
+                leg: "SL".to_string(),
+                sell_qty: trade.remaining_qty,
+                tp_level: None,
+            });
+        }
+    }
+
+    // 2. Time-Stop (TTL)
+    if let (Some(ts), Some(deadline)) = (&plan.time_stop, trade.ttl_deadline) {
+        if now_sec >= deadline {
+            let underwater = price < trade.entry_price;
+            if ts.condition == TtlCondition::AlwaysExit || underwater {
+                return Some(ExitDecision {
+                    reason: if ts.condition == TtlCondition::ExitIfUnderwater {
+                        "TIME_STOP_UNDERWATER".to_string()
+                    } else {
+                        "TIME_STOP_TTL".to_string()
+                    },
+                    leg: "TIME_STOP".to_string(),
+                    sell_qty: trade.remaining_qty,
+                    tp_level: None,
+                });
+            }
+        }
+    }
+
+    // 3. Take-Profit / Trailing Stop / Indicator Exit
+    match &plan.take_profit {
+        CompiledTakeProfit::None => None,
+        CompiledTakeProfit::TargetSell { .. } => {
+            for tp in &trade.take_profits {
+                if trade.tp_filled_levels.contains(&tp.level) {
+                    continue;
+                }
+                if tp.price > 0.0 && price >= tp.price {
+                    let alloc = tp.alloc_pct.unwrap_or(100.0).clamp(1.0, 100.0);
+                    let qty = if alloc >= 99.9 {
+                        trade.remaining_qty
+                    } else {
+                        (trade.net_qty * (alloc / 100.0)).min(trade.remaining_qty)
+                    };
+                    return Some(ExitDecision {
+                        reason: format!("TP{} ({:.6} >= {:.6})", tp.level, price, tp.price),
+                        leg: "TP".to_string(),
+                        sell_qty: qty,
+                        tp_level: Some(tp.level),
+                    });
+                }
+            }
+            None
+        }
+        CompiledTakeProfit::TrailingStop {
+            mode,
+            activation_step_pct,
+            use_initial_stop,
+            timing,
+            candle_tf,
+        } => {
+            let gain_pct = if trade.entry_price > 0.0 {
+                ((trade.peak_price - trade.entry_price) / trade.entry_price) * 100.0
+            } else {
+                0.0
+            };
+
+            if !trade.trailing_activated && gain_pct >= *activation_step_pct {
+                trade.trailing_activated = true;
+                if *use_initial_stop {
+                    // Lock initial breakeven/buffer floor on activation
+                    let init_floor = trade.entry_price * (1.0 + (*activation_step_pct * 0.1) / 100.0);
+                    if trade.trailing_floor_price.map_or(true, |f| init_floor > f) {
+                        trade.trailing_floor_price = Some(init_floor);
+                    }
+                }
+            }
+
+            if !trade.trailing_activated {
+                return None;
+            }
+
+            // Update trailing floor monotonically upward
+            match mode {
+                TrailingStopMode::FixedStaircase { rungs_pct } => {
+                    let mut highest_rung: Option<f64> = None;
+                    for &r in rungs_pct {
+                        if gain_pct >= r {
+                            highest_rung = Some(r);
+                        }
+                    }
+                    if let Some(r) = highest_rung {
+                        // Lock floor at previous rung (or breakeven if first rung)
+                        let idx = rungs_pct.iter().position(|&x| (x - r).abs() < 1e-9).unwrap_or(0);
+                        let floor_pct = if idx > 0 { rungs_pct[idx - 1] } else { 0.0 };
+                        let candidate = trade.entry_price * (1.0 + floor_pct / 100.0);
+                        if trade.trailing_floor_price.map_or(true, |f| candidate > f) {
+                            trade.trailing_floor_price = Some(candidate);
+                        }
+                    }
+                }
+                TrailingStopMode::CandlesStaircase {
+                    tf,
+                    trigger_level,
+                    expansion_midpoint_pct,
+                    ..
+                } => {
+                    if let Some(bar) = snap.klines.get(tf) {
+                        let mut candidate = match trigger_level {
+                            CandleTriggerLevel::Low => bar.low,
+                            CandleTriggerLevel::Open => bar.open,
+                            CandleTriggerLevel::Midpoint => (bar.open + bar.close) * 0.5,
+                            CandleTriggerLevel::Close => bar.close,
+                            CandleTriggerLevel::High => bar.high,
+                        };
+                        if *expansion_midpoint_pct > 0.0 && bar.close > bar.open && bar.open > 0.0 {
+                            let body_pct = ((bar.close - bar.open) / bar.open) * 100.0;
+                            if body_pct >= *expansion_midpoint_pct {
+                                candidate = candidate.max((bar.open + bar.close) * 0.5);
+                            }
+                        }
+                        if candidate > 0.0 && trade.trailing_floor_price.map_or(true, |f| candidate > f) {
+                            trade.trailing_floor_price = Some(candidate);
+                        }
+                    }
+                }
+                TrailingStopMode::IndicatorTrail {
+                    tf,
+                    slot_idx,
+                    is_atr,
+                    offset_pct,
+                    atr_multiplier,
+                } => {
+                    if let Some(frame) = snap.frames.get(tf) {
+                        if let Some(&val) = frame.values.get(*slot_idx) {
+                            if val.is_finite() && val > 0.0 {
+                                let candidate = if *is_atr {
+                                    trade.peak_price - (*atr_multiplier * val)
+                                } else {
+                                    val * (1.0 + offset_pct / 100.0)
+                                };
+                                if candidate > 0.0
+                                    && trade.trailing_floor_price.map_or(true, |f| candidate > f)
+                                {
+                                    trade.trailing_floor_price = Some(candidate);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let should_check_trigger = match timing {
+                ExitCheckTiming::Tick => true,
+                ExitCheckTiming::CandleClose => closed_tf == Some(*candle_tf),
+            };
+            if should_check_trigger {
+                if let Some(floor) = trade.trailing_floor_price {
+                    if price <= floor {
+                        return Some(ExitDecision {
+                            reason: format!("TRAILING_STOP ({:.6} <= {:.6})", price, floor),
+                            leg: "TRAILING".to_string(),
+                            sell_qty: trade.remaining_qty,
+                            tp_level: None,
+                        });
+                    }
+                }
+            }
+            None
+        }
+        CompiledTakeProfit::IndicatorExit {
+            combinator,
+            rules,
+            only_if_in_profit,
+            timing,
+        } => {
+            if rules.is_empty() {
+                return None;
+            }
+            if *only_if_in_profit && price <= trade.entry_price {
+                return None;
+            }
+            let should_check = match timing {
+                ExitCheckTiming::Tick => true,
+                ExitCheckTiming::CandleClose => closed_tf.is_some(),
+            };
+            if should_check && snap.eval_rules(*combinator, rules) {
+                return Some(ExitDecision {
+                    reason: "INDICATOR_EXIT".to_string(),
+                    leg: "INDICATOR_EXIT".to_string(),
+                    sell_qty: trade.remaining_qty,
+                    tp_level: None,
+                });
+            }
+            None
+        }
+    }
+}
+
+async fn load_all_bot_execs(
+    redis_conn: &mut redis::aio::ConnectionManager,
+    bots: &DashMap<String, CompiledBotExec>,
+) {
+    let raw_map: Result<HashMap<String, Vec<u8>>, _> = redis_conn.hgetall(KEY_BOTS_EXEC).await;
+    if let Ok(map) = raw_map {
+        let mut live = std::collections::HashSet::new();
+        for (bot_id, bytes) in map {
+            if let Ok(bundle) = decode_bin::<CompiledBotExec>(&bytes) {
+                live.insert(bot_id.clone());
+                bots.insert(bot_id, bundle);
+            }
+        }
+        bots.retain(|k, _| live.contains(k));
+        info!("⚡ [executor] Loaded {} active bot execution plan(s)", bots.len());
+    }
+}
+
+fn trade_exit_meta(trade: &LiveTrade) -> serde_json::Value {
+    serde_json::json!({
+        "stop_loss_price": trade.stop_loss_price,
+        "take_profits": trade.take_profits,
+        "tp_filled_levels": trade.tp_filled_levels,
+        "trailing_activated": trade.trailing_activated,
+        "trailing_floor_price": trade.trailing_floor_price,
+        "peak_price": trade.peak_price,
+        "ttl_deadline": trade.ttl_deadline,
+    })
+}
+
+async fn push_db_event(redis_conn: &mut redis::aio::ConnectionManager, val: serde_json::Value) {
+    if let Ok(s) = serde_json::to_string(&val) {
+        xadd_json(redis_conn, STREAM_DB_EVENTS, STREAM_DB_MAXLEN, &s).await;
+    }
+}
+
+async fn handle_signal_intent(
+    intent: BotSignalIntent,
+    bots: &DashMap<String, CompiledBotExec>,
+    market: &DashMap<String, MarketSnap>,
+    redis_conn: &mut redis::aio::ConnectionManager,
+) {
+    let Some(bot_ref) = bots.get(&intent.bot_id) else {
+        return;
+    };
+    let bot = bot_ref.clone();
+    drop(bot_ref);
+
+    let Some(cred_id) = bot.cred_id.clone() else {
+        warn!("⚠️ [executor] Bot {} has no API credential linked; skipping entry", bot.bot_id);
+        crate::wire::emit_bot_log(
+            redis_conn,
+            &bot.bot_id,
+            "EXEC",
+            "WARN",
+            &intent.symbol,
+            "Skipped entry — no Exchange API profile linked (Stage 04)",
+        )
+        .await;
+        return;
+    };
+
+    let trig = &bot.execution.signal_trigger;
+    if trig.accepted_side != "ANY" && !trig.accepted_side.eq_ignore_ascii_case(&intent.side) {
+        return;
+    }
+    if !trig.symbols.allows(&intent.symbol) {
+        return;
+    }
+
+    let snap = market
+        .get(&intent.symbol)
+        .map(|s| s.clone())
+        .unwrap_or_else(|| MarketSnap {
+            price: intent.signal_price,
+            bid: intent.signal_price,
+            ask: intent.signal_price,
+            ..Default::default()
+        });
+
+    let entry = &bot.execution.entry;
+    if snap.spread_pct() > entry.max_slippage_pct {
+        warn!(
+            "⚠️ [executor] Bot {} skipped {} — spread {:.3}% > max_slippage {:.3}%",
+            bot.bot_id,
+            intent.symbol,
+            snap.spread_pct(),
+            entry.max_slippage_pct
+        );
+        crate::wire::emit_bot_log(
+            redis_conn,
+            &bot.bot_id,
+            "EXEC",
+            "WARN",
+            &intent.symbol,
+            format!(
+                "Skipped entry — spread {:.3}% > max slippage {:.3}%",
+                snap.spread_pct(),
+                entry.max_slippage_pct
+            ),
+        )
+        .await;
+        return;
+    }
+
+    let mult = if intent.size_multiplier.is_finite() && intent.size_multiplier > 0.0 {
+        intent.size_multiplier
+    } else {
+        1.0
+    };
+    let size_usdt = (bot.base_trade_size_usdt * mult).min(bot.max_capital_cap_usdt);
+    let sym_field = format!("open:{}", intent.symbol.to_uppercase());
+
+    // MERGE_AVERAGE (Classic Blended DCA): honor Entry Workflow's `merge_position` when
+    // `position_mode == FromSignal`, or allow Execution to force Independent / MergeAverage.
+    let should_merge = match entry.position_mode {
+        PositionMode::FromSignal => intent.merge_position,
+        PositionMode::MergeAverage => true,
+        PositionMode::Independent => false,
+    };
+    if should_merge {
+        if let Ok(all_trades) = redis_conn
+            .hgetall::<_, HashMap<String, Vec<u8>>>(key_live_trades(&bot.bot_id))
+            .await
+        {
+            let existing_open = all_trades.values().find_map(|b| {
+                let t = decode_bin::<LiveTrade>(b).ok()?;
+                if t.status == "OPEN" && t.symbol.eq_ignore_ascii_case(&intent.symbol) {
+                    Some(t)
+                } else {
+                    None
+                }
+            });
+            if let Some(open_trade) = existing_open {
+                let dca_script = redis::Script::new(LUA_RESERVE_DCA_BUDGET);
+                let dres: Result<(i32, String), _> = dca_script
+                    .key(key_bot_wallet(&bot.bot_id))
+                    .key(key_account_balance(&cred_id))
+                    .arg(size_usdt)
+                    .arg(bot.max_capital_cap_usdt)
+                    .invoke_async(redis_conn)
+                    .await;
+                match dres {
+                    Ok((1, _)) => {}
+                    Ok((_, reason)) => {
+                        info!(
+                            "🛡️ [executor] Bot {} skipped DCA merge on {} ({}) — {}",
+                            bot.bot_id, intent.symbol, size_usdt, reason
+                        );
+                        return;
+                    }
+                    Err(e) => {
+                        error!("❌ [executor] DCA Lua reservation error: {}", e);
+                        return;
+                    }
+                }
+                let short_id = open_trade.trade_id.replace('-', "");
+                let now_ms = chrono::Utc::now().timestamp_millis();
+                let dca_cid = format!("zb_{}_D{}", &short_id[..12], now_ms % 100_000);
+                let (order_type, side, limit_price, qty_opt, quote_qty_opt) = match &entry.order {
+                    CompiledOrderSpec::Market { side_override } => {
+                        let s = side_override.clone().unwrap_or_else(|| "BUY".to_string());
+                        ("MARKET".to_string(), s, None, None, Some(size_usdt))
+                    }
+                    CompiledOrderSpec::Limit {
+                        side_override,
+                        price_ast,
+                        ..
+                    } => {
+                        let s = side_override.clone().unwrap_or_else(|| "BUY".to_string());
+                        let px = snap
+                            .eval_math(price_ast, intent.signal_price)
+                            .unwrap_or(intent.signal_price);
+                        let q = if px > 0.0 { size_usdt / px } else { 0.0 };
+                        ("LIMIT".to_string(), s, Some(px), Some(q), None)
+                    }
+                };
+                let _: redis::RedisResult<()> = redis_conn
+                    .hset(
+                        KEY_CID_MAP,
+                        &dca_cid,
+                        format!("{}:{}:DCA_ADD:{:.4}", bot.bot_id, open_trade.trade_id, size_usdt),
+                    )
+                    .await;
+                push_db_event(
+                    redis_conn,
+                    serde_json::json!({
+                        "type": "ORDER_CREATED",
+                        "trade_id": open_trade.trade_id,
+                        "bot_id": bot.bot_id,
+                        "user_id": bot.user_id,
+                        "cred_id": cred_id,
+                        "exchange": bot.exchange,
+                        "symbol": intent.symbol,
+                        "side": side,
+                        "order_type": order_type,
+                        "leg": "DCA_ADD",
+                        "client_order_id": dca_cid,
+                        "price": limit_price.unwrap_or(intent.signal_price),
+                        "qty": qty_opt.unwrap_or(0.0),
+                        "created_at": now_ms / 1000
+                    }),
+                )
+                .await;
+                let cmd = TransporterCommand::PlaceOrder {
+                    v: WIRE_VERSION,
+                    trade_id: open_trade.trade_id.clone(),
+                    bot_id: bot.bot_id.clone(),
+                    user_id: bot.user_id.clone(),
+                    cred_id,
+                    exchange: bot.exchange.clone(),
+                    symbol: intent.symbol.clone(),
+                    side,
+                    order_type,
+                    leg: "DCA_ADD".to_string(),
+                    client_order_id: dca_cid,
+                    qty: qty_opt,
+                    quote_qty: quote_qty_opt,
+                    price: limit_price,
+                    ts_ms: now_ms,
+                };
+                if let Ok(cbytes) = encode_bin(&cmd) {
+                    xadd_bin(redis_conn, STREAM_TRANSPORTER_CMD, STREAM_EXEC_MAXLEN, &cbytes).await;
+                    info!(
+                        "➕ [executor] Dispatched MERGE_AVERAGE DCA buy | bot={} | {} ${:.2} -> trade={}",
+                        bot.bot_id, intent.symbol, size_usdt, open_trade.trade_id
+                    );
+                }
+                return;
+            }
+        }
+    }
+
+    // Enforce Bot-level global Max Open Trades cap before opening a new independent position
+    if bot.max_open_trades > 0 {
+        if let Ok(all_trades) = redis_conn
+            .hgetall::<_, HashMap<String, Vec<u8>>>(key_live_trades(&bot.bot_id))
+            .await
+        {
+            let active_count = all_trades
+                .values()
+                .filter_map(|b| decode_bin::<LiveTrade>(b).ok())
+                .filter(|t| t.status == "OPEN" || t.status == "PENDING")
+                .count() as u32;
+            if active_count >= bot.max_open_trades {
+                info!(
+                    "🛡️ [executor] Bot {} skipped {} — max_open_trades reached ({}/{})",
+                    bot.bot_id, intent.symbol, active_count, bot.max_open_trades
+                );
+                crate::wire::emit_bot_log(
+                    redis_conn,
+                    &bot.bot_id,
+                    "EXEC",
+                    "WARN",
+                    &intent.symbol,
+                    format!(
+                        "Skipped entry — Max Open Trades cap reached ({}/{})",
+                        active_count, bot.max_open_trades
+                    ),
+                )
+                .await;
+                return;
+            }
+        }
+    }
+
+    let script = redis::Script::new(LUA_RESERVE_BOT_BUDGET);
+    let res: Result<(i32, String), _> = script
+        .key(key_bot_wallet(&bot.bot_id))
+        .key(key_account_balance(&cred_id))
+        .arg(size_usdt)
+        .arg(bot.max_capital_cap_usdt)
+        .arg(&sym_field)
+        .arg(entry.max_concurrent_per_token)
+        .invoke_async(redis_conn)
+        .await;
+
+    match res {
+        Ok((1, _)) => {}
+        Ok((_, reason)) => {
+            info!(
+                "🛡️ [executor] Bot {} skipped {} ({}) — {}",
+                bot.bot_id, intent.symbol, size_usdt, reason
+            );
+            return;
+        }
+        Err(e) => {
+            error!("❌ [executor] Lua reservation error: {}", e);
+            return;
+        }
+    }
+
+    let trade_id = uuid::Uuid::new_v4().to_string();
+    let short_id = trade_id.replace('-', "");
+    let entry_cid = format!("zb_{}_E", &short_id[..16]);
+    let now_sec = chrono::Utc::now().timestamp();
+
+    let (order_type, side, limit_price, qty_opt, quote_qty_opt) = match &entry.order {
+        CompiledOrderSpec::Market { side_override } => {
+            let s = side_override.clone().unwrap_or_else(|| intent.side.clone());
+            ("MARKET".to_string(), s, None, None, Some(size_usdt))
+        }
+        CompiledOrderSpec::Limit {
+            side_override,
+            price_ast,
+            ..
+        } => {
+            let s = side_override.clone().unwrap_or_else(|| intent.side.clone());
+            let px = snap.eval_math(price_ast, intent.signal_price).unwrap_or(intent.signal_price);
+            let q = if px > 0.0 { size_usdt / px } else { 0.0 };
+            ("LIMIT".to_string(), s, Some(px), Some(q), None)
+        }
+    };
+
+    // Pre-create PENDING trade in Redis BEFORE dispatching to transporter!
+    let live_trade = LiveTrade {
+        trade_id: trade_id.clone(),
+        bot_id: bot.bot_id.clone(),
+        user_id: bot.user_id.clone(),
+        cred_id: cred_id.clone(),
+        exchange: bot.exchange.clone(),
+        symbol: intent.symbol.clone(),
+        side: side.clone(),
+        status: "PENDING".to_string(),
+        entry_order_type: order_type.clone(),
+        entry_client_order_id: entry_cid.clone(),
+        entry_price: limit_price.unwrap_or(intent.signal_price),
+        gross_qty: qty_opt.unwrap_or(0.0),
+        net_qty: 0.0,
+        remaining_qty: 0.0,
+        notional_usdt: size_usdt,
+        fee_usdt: 0.0,
+        stop_loss_price: intent.suggested_sl,
+        take_profits: intent.suggested_tps.clone(),
+        tp_filled_levels: Vec::new(),
+        trailing_activated: false,
+        trailing_floor_price: None,
+        peak_price: limit_price.unwrap_or(intent.signal_price),
+        opened_at: now_sec,
+        ttl_deadline: None,
+    };
+
+    let signal_ts_ms = if intent.ts_ms > 0 {
+        intent.ts_ms
+    } else {
+        chrono::Utc::now().timestamp_millis()
+    };
+    if let Ok(tbytes) = encode_bin(&live_trade) {
+        let _: redis::RedisResult<()> = redis_conn
+            .hset(key_live_trades(&bot.bot_id), &trade_id, tbytes)
+            .await;
+        let _: redis::RedisResult<()> = redis_conn
+            .hset(
+                KEY_CID_MAP,
+                &entry_cid,
+                format!("{}:{}:ENTRY:{}", bot.bot_id, trade_id, signal_ts_ms),
+            )
+            .await;
+    }
+
+    // Persist initial PENDING trade + order via db_worker
+    push_db_event(
+        redis_conn,
+        serde_json::json!({
+            "type": "TRADE_CREATED",
+            "trade_id": trade_id,
+            "bot_id": bot.bot_id,
+            "user_id": bot.user_id,
+            "cred_id": cred_id,
+            "exchange": bot.exchange,
+            "symbol": intent.symbol,
+            "side": side,
+            "entry_price": live_trade.entry_price,
+            "notional_usdt": size_usdt,
+            "opened_at": now_sec
+        }),
+    )
+    .await;
+    push_db_event(
+        redis_conn,
+        serde_json::json!({
+            "type": "ORDER_CREATED",
+            "trade_id": trade_id,
+            "bot_id": bot.bot_id,
+            "user_id": bot.user_id,
+            "cred_id": cred_id,
+            "exchange": bot.exchange,
+            "symbol": intent.symbol,
+            "side": side,
+            "order_type": order_type,
+            "leg": "ENTRY",
+            "client_order_id": entry_cid,
+            "price": live_trade.entry_price,
+            "qty": qty_opt.unwrap_or(0.0),
+            "created_at": now_sec
+        }),
+    )
+    .await;
+
+    // Dispatch strictly to `transporter` (executor NEVER makes HTTP calls!)
+    let cmd = TransporterCommand::PlaceOrder {
+        v: WIRE_VERSION,
+        trade_id,
+        bot_id: bot.bot_id,
+        user_id: bot.user_id,
+        cred_id,
+        exchange: bot.exchange,
+        symbol: intent.symbol,
+        side,
+        order_type,
+        leg: "ENTRY".to_string(),
+        client_order_id: entry_cid,
+        qty: qty_opt,
+        quote_qty: quote_qty_opt,
+        price: limit_price,
+        ts_ms: chrono::Utc::now().timestamp_millis(),
+    };
+    if let Ok(cbytes) = encode_bin(&cmd) {
+        xadd_bin(redis_conn, STREAM_TRANSPORTER_CMD, STREAM_EXEC_MAXLEN, &cbytes).await;
+    }
+}
+
+async fn handle_fill_event(
+    fill: FillEvent,
+    bots: &DashMap<String, CompiledBotExec>,
+    market: &DashMap<String, MarketSnap>,
+    redis_conn: &mut redis::aio::ConnectionManager,
+) {
+    let mapping: Option<String> = redis_conn
+        .hget(KEY_CID_MAP, &fill.client_order_id)
+        .await
+        .ok()
+        .flatten();
+    let Some(map_str) = mapping else {
+        return;
+    };
+    let parts: Vec<&str> = map_str.split(':').collect();
+    if parts.len() < 3 {
+        return;
+    }
+    let (bot_id, trade_id, leg) = (parts[0], parts[1], parts[2]);
+
+    let raw_trade: Option<Vec<u8>> = redis_conn
+        .hget(key_live_trades(bot_id), trade_id)
+        .await
+        .ok()
+        .flatten();
+    let Some(tbytes) = raw_trade else {
+        return;
+    };
+    let Ok(mut trade) = decode_bin::<LiveTrade>(&tbytes) else {
+        return;
+    };
+    let now_sec = chrono::Utc::now().timestamp();
+    let sym_field = format!("open:{}", trade.symbol.to_uppercase());
+
+    if leg == "ENTRY" {
+        match fill.status.as_str() {
+            "FILLED" | "PARTIALLY_FILLED" => {
+                trade.status = "OPEN".to_string();
+                if fill.executed_price > 0.0 {
+                    trade.entry_price = fill.executed_price;
+                    trade.peak_price = fill.executed_price;
+                }
+                trade.gross_qty += fill.gross_qty;
+                trade.net_qty += fill.net_qty;
+                trade.remaining_qty = trade.net_qty;
+                trade.fee_usdt += fill.fee_usdt;
+                trade.opened_at = now_sec;
+
+                // Arm Exit Engine levels from confirmed fill price
+                if let Some(bot) = bots.get(bot_id) {
+                    if let Some(exit) = &bot.execution.exit {
+                        let snap = market.get(&trade.symbol).map(|s| s.clone()).unwrap_or_default();
+                        if let Some(sl_ast) = &exit.stop_loss_ast {
+                            if let Some(sl_px) = snap.eval_math(sl_ast, trade.entry_price) {
+                                if sl_px > 0.0 {
+                                    trade.stop_loss_price = Some(sl_px);
+                                }
+                            }
+                        }
+                        if let Some(ts) = &exit.time_stop {
+                            trade.ttl_deadline = Some(now_sec + ts.ttl_secs);
+                        }
+                        if let CompiledTakeProfit::TargetSell {
+                            from_signal,
+                            fallback_targets,
+                        } = &exit.take_profit
+                        {
+                            if !*from_signal || trade.take_profits.is_empty() {
+                                trade.take_profits = fallback_targets
+                                    .iter()
+                                    .filter_map(|t| {
+                                        snap.eval_math(&t.ast, trade.entry_price).map(|px| {
+                                            SignalTarget {
+                                                level: t.level,
+                                                price: px,
+                                                alloc_pct: t.alloc_pct,
+                                            }
+                                        })
+                                    })
+                                    .collect();
+                            }
+                        }
+                    }
+                }
+
+                if fill.status == "FILLED" {
+                    // Move reserved_usdt -> used_usdt on bot wallet
+                    let _: redis::RedisResult<()> = redis::cmd("HINCRBYFLOAT")
+                        .arg(key_bot_wallet(bot_id))
+                        .arg("reserved_usdt")
+                        .arg(-trade.notional_usdt)
+                        .query_async(redis_conn)
+                        .await;
+                    let _: redis::RedisResult<()> = redis::cmd("HINCRBYFLOAT")
+                        .arg(key_bot_wallet(bot_id))
+                        .arg("used_usdt")
+                        .arg(trade.notional_usdt)
+                        .query_async(redis_conn)
+                        .await;
+                    let _: redis::RedisResult<()> = redis_conn.hdel(KEY_CID_MAP, &fill.client_order_id).await;
+                }
+
+                if let Ok(nb) = encode_bin(&trade) {
+                    let _: redis::RedisResult<()> = redis_conn
+                        .hset(key_live_trades(bot_id), trade_id, nb)
+                        .await;
+                    let _: redis::RedisResult<()> = redis_conn
+                        .sadd(
+                            key_live_trades_by_sym(&trade.symbol),
+                            format!("{}:{}", bot_id, trade_id),
+                        )
+                        .await;
+                }
+
+                let signal_ts_ms: i64 = parts.get(3).and_then(|s| s.parse().ok()).unwrap_or(0);
+                let fill_ts_ms = if fill.ts_ms > 0 {
+                    fill.ts_ms
+                } else {
+                    chrono::Utc::now().timestamp_millis()
+                };
+                let entry_latency_ms: Option<i64> = if signal_ts_ms > 0 && fill_ts_ms >= signal_ts_ms {
+                    let diff = fill_ts_ms - signal_ts_ms;
+                    // For resting LIMIT orders that wait on the book, only record instant fills (<= 15s)
+                    if trade.entry_order_type.eq_ignore_ascii_case("MARKET") || diff <= 15_000 {
+                        Some(diff)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                let mut open_meta = trade_exit_meta(&trade);
+                if let (Some(ms), Some(obj)) = (entry_latency_ms, open_meta.as_object_mut()) {
+                    obj.insert("entryLatencyMs".to_string(), serde_json::json!(ms));
+                }
+
+                push_db_event(
+                    redis_conn,
+                    serde_json::json!({
+                        "type": "TRADE_OPENED",
+                        "trade_id": trade.trade_id,
+                        "entry_price": trade.entry_price,
+                        "qty": trade.net_qty,
+                        "fee_usdt": trade.fee_usdt,
+                        "opened_at": trade.opened_at,
+                        "meta": open_meta
+                    }),
+                )
+                .await;
+                let tp_summary = if trade.take_profits.is_empty() {
+                    "none".to_string()
+                } else {
+                    trade
+                        .take_profits
+                        .iter()
+                        .map(|t| format!("TP{}={:.6}({:.0}%)", t.level, t.price, t.alloc_pct.unwrap_or(100.0)))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                let sl_summary = trade
+                    .stop_loss_price
+                    .map(|p| format!("{:.6}", p))
+                    .unwrap_or_else(|| "none".to_string());
+                let speed_suffix = entry_latency_ms
+                    .map(|ms| format!(" · Filled in {}ms", ms))
+                    .unwrap_or_default();
+                info!(
+                    "✅ [executor] Position OPEN | bot={} | {} qty={:.6} @ {:.6} | SL={} | TPs=[{}] | TTL={:?}{}",
+                    bot_id, trade.symbol, trade.net_qty, trade.entry_price, sl_summary, tp_summary, trade.ttl_deadline, speed_suffix
+                );
+                crate::wire::emit_bot_log(
+                    redis_conn,
+                    bot_id,
+                    "FILL",
+                    "SUCCESS",
+                    &trade.symbol,
+                    format!(
+                        "Position OPEN — filled {:.6} @ {:.6} (fee ${:.4}) · Armed TPs=[{}] SL={}{}",
+                        trade.net_qty, trade.entry_price, trade.fee_usdt, tp_summary, sl_summary, speed_suffix
+                    ),
+                )
+                .await;
+            }
+            "REJECTED" | "CANCELED" | "EXPIRED" => {
+                let _: redis::RedisResult<()> = redis_conn.hdel(key_live_trades(bot_id), trade_id).await;
+                let _: redis::RedisResult<()> = redis_conn.hdel(KEY_CID_MAP, &fill.client_order_id).await;
+                let _: redis::RedisResult<()> = redis::cmd("HINCRBYFLOAT")
+                    .arg(key_bot_wallet(bot_id))
+                    .arg("reserved_usdt")
+                    .arg(-trade.notional_usdt)
+                    .query_async(redis_conn)
+                    .await;
+                let _: redis::RedisResult<()> = redis::cmd("HINCRBY")
+                    .arg(key_bot_wallet(bot_id))
+                    .arg(&sym_field)
+                    .arg(-1)
+                    .query_async(redis_conn)
+                    .await;
+                let fail_reason = fill.error_msg.unwrap_or_else(|| fill.status.clone());
+                push_db_event(
+                    redis_conn,
+                    serde_json::json!({
+                        "type": "TRADE_FAILED",
+                        "trade_id": trade.trade_id,
+                        "reason": fail_reason,
+                        "closed_at": now_sec
+                    }),
+                )
+                .await;
+                crate::wire::emit_bot_log(
+                    redis_conn,
+                    bot_id,
+                    "ORDER",
+                    "ERROR",
+                    &trade.symbol,
+                    format!("Entry order {} — {}", fill.status, fail_reason),
+                )
+                .await;
+            }
+            _ => {}
+        }
+    } else if leg == "DCA_ADD" {
+        let reserved_dca: f64 = parts.get(3).and_then(|s| s.parse().ok()).unwrap_or(0.0);
+        match fill.status.as_str() {
+            "FILLED" | "PARTIALLY_FILLED" => {
+                apply_blended_dca_fill(
+                    &mut trade,
+                    fill.executed_price,
+                    fill.gross_qty,
+                    fill.net_qty,
+                    fill.fee_usdt,
+                );
+                // Re-arm Exit Engine SL/TPs relative to the new blended average entry price
+                if let Some(bot) = bots.get(bot_id) {
+                    if let Some(exit) = &bot.execution.exit {
+                        let snap = market.get(&trade.symbol).map(|s| s.clone()).unwrap_or_default();
+                        if let Some(sl_ast) = &exit.stop_loss_ast {
+                            if let Some(sl_px) = snap.eval_math(sl_ast, trade.entry_price) {
+                                if sl_px > 0.0 {
+                                    trade.stop_loss_price = Some(sl_px);
+                                }
+                            }
+                        }
+                        if let CompiledTakeProfit::TargetSell {
+                            fallback_targets, ..
+                        } = &exit.take_profit
+                        {
+                            if !fallback_targets.is_empty() {
+                                trade.take_profits = fallback_targets
+                                    .iter()
+                                    .filter_map(|t| {
+                                        snap.eval_math(&t.ast, trade.entry_price).map(|px| {
+                                            SignalTarget {
+                                                level: t.level,
+                                                price: px,
+                                                alloc_pct: t.alloc_pct,
+                                            }
+                                        })
+                                    })
+                                    .collect();
+                            }
+                        }
+                    }
+                }
+                if fill.status == "FILLED" && reserved_dca > 0.0 {
+                    let _: redis::RedisResult<()> = redis::cmd("HINCRBYFLOAT")
+                        .arg(key_bot_wallet(bot_id))
+                        .arg("reserved_usdt")
+                        .arg(-reserved_dca)
+                        .query_async(redis_conn)
+                        .await;
+                    let _: redis::RedisResult<()> = redis::cmd("HINCRBYFLOAT")
+                        .arg(key_bot_wallet(bot_id))
+                        .arg("used_usdt")
+                        .arg(reserved_dca)
+                        .query_async(redis_conn)
+                        .await;
+                    let _: redis::RedisResult<()> =
+                        redis_conn.hdel(KEY_CID_MAP, &fill.client_order_id).await;
+                }
+                if let Ok(tbytes) = encode_bin(&trade) {
+                    let _: redis::RedisResult<()> = redis_conn
+                        .hset(key_live_trades(bot_id), trade_id, tbytes)
+                        .await;
+                }
+                push_db_event(
+                    redis_conn,
+                    serde_json::json!({
+                        "type": "TRADE_AVERAGED",
+                        "trade_id": trade.trade_id,
+                        "entry_price": trade.entry_price,
+                        "qty": trade.net_qty,
+                        "remaining_qty": trade.remaining_qty,
+                        "notional_usdt": trade.notional_usdt,
+                        "fee_usdt": trade.fee_usdt,
+                        "meta": trade_exit_meta(&trade),
+                        "updated_at": now_sec
+                    }),
+                )
+                .await;
+                info!(
+                    "📊 [executor] DCA MERGED | bot={} | {} new_avg={:.6} total_qty={:.6}",
+                    bot_id, trade.symbol, trade.entry_price, trade.net_qty
+                );
+            }
+            "REJECTED" | "CANCELED" | "EXPIRED" => {
+                let _: redis::RedisResult<()> =
+                    redis_conn.hdel(KEY_CID_MAP, &fill.client_order_id).await;
+                if reserved_dca > 0.0 {
+                    let _: redis::RedisResult<()> = redis::cmd("HINCRBYFLOAT")
+                        .arg(key_bot_wallet(bot_id))
+                        .arg("reserved_usdt")
+                        .arg(-reserved_dca)
+                        .query_async(redis_conn)
+                        .await;
+                }
+            }
+            _ => {}
+        }
+    } else if fill.status == "FILLED" {
+        // Exit leg FILLED -> close trade and release per-bot capital
+        let exit_px = if fill.executed_price > 0.0 {
+            fill.executed_price
+        } else {
+            trade.entry_price
+        };
+        let sold_qty = fill.gross_qty.max(trade.remaining_qty);
+        trade.fee_usdt += fill.fee_usdt;
+        let gross_pnl = (exit_px - trade.entry_price) * sold_qty;
+        let net_pnl = gross_pnl - trade.fee_usdt;
+        let pnl_pct = if trade.notional_usdt > 0.0 {
+            (net_pnl / trade.notional_usdt) * 100.0
+        } else {
+            0.0
+        };
+
+        let _: redis::RedisResult<()> = redis_conn.hdel(key_live_trades(bot_id), trade_id).await;
+        let _: redis::RedisResult<()> = redis_conn
+            .srem(
+                key_live_trades_by_sym(&trade.symbol),
+                format!("{}:{}", bot_id, trade_id),
+            )
+            .await;
+        let _: redis::RedisResult<()> = redis_conn.hdel(KEY_CID_MAP, &fill.client_order_id).await;
+        let _: redis::RedisResult<()> = redis::cmd("HINCRBYFLOAT")
+            .arg(key_bot_wallet(bot_id))
+            .arg("used_usdt")
+            .arg(-trade.notional_usdt)
+            .query_async(redis_conn)
+            .await;
+        let _: redis::RedisResult<()> = redis::cmd("HINCRBYFLOAT")
+            .arg(key_bot_wallet(bot_id))
+            .arg("realized_pnl_usdt")
+            .arg(net_pnl)
+            .query_async(redis_conn)
+            .await;
+        let _: redis::RedisResult<()> = redis::cmd("HINCRBY")
+            .arg(key_bot_wallet(bot_id))
+            .arg(&sym_field)
+            .arg(-1)
+            .query_async(redis_conn)
+            .await;
+
+        let trigger_ts_ms: i64 = parts.get(3).and_then(|s| s.parse().ok()).unwrap_or(0);
+        let fill_ts_ms = if fill.ts_ms > 0 {
+            fill.ts_ms
+        } else {
+            chrono::Utc::now().timestamp_millis()
+        };
+        let exit_latency_ms: Option<i64> = if trigger_ts_ms > 0 && fill_ts_ms >= trigger_ts_ms {
+            Some(fill_ts_ms - trigger_ts_ms)
+        } else {
+            None
+        };
+        let speed_suffix = exit_latency_ms
+            .map(|ms| format!(" · Filled in {}ms", ms))
+            .unwrap_or_default();
+
+        push_db_event(
+            redis_conn,
+            serde_json::json!({
+                "type": "TRADE_CLOSED",
+                "trade_id": trade.trade_id,
+                "exit_price": exit_px,
+                "realized_pnl_usdt": net_pnl,
+                "realized_pnl_pct": pnl_pct,
+                "fee_usdt": trade.fee_usdt,
+                "exit_reason": leg,
+                "closed_at": now_sec,
+                "exit_latency_ms": exit_latency_ms
+            }),
+        )
+        .await;
+        info!(
+            "🏁 [executor] Position CLOSED | bot={} | {} @ {:.6} | PnL={:+.2} USDT ({:+.2}%) | leg={}{}",
+            bot_id, trade.symbol, exit_px, net_pnl, pnl_pct, leg, speed_suffix
+        );
+        crate::wire::emit_bot_log(
+            redis_conn,
+            bot_id,
+            "EXIT",
+            if net_pnl >= 0.0 { "SUCCESS" } else { "WARN" },
+            &trade.symbol,
+            format!(
+                "Position CLOSED ({}) @ {:.6} | PnL {:+.2} USDT ({:+.2}%) | fee ${:.4}{}",
+                leg, exit_px, net_pnl, pnl_pct, trade.fee_usdt, speed_suffix
+            ),
+        )
+        .await;
+    }
+}
+
+async fn check_open_trades_for_symbol(
+    sym: &str,
+    closed_tf: Option<TimeframeId>,
+    bots: &DashMap<String, CompiledBotExec>,
+    market: &DashMap<String, MarketSnap>,
+    redis_conn: &mut redis::aio::ConnectionManager,
+) {
+    let members: Vec<String> = redis_conn
+        .smembers(key_live_trades_by_sym(sym))
+        .await
+        .unwrap_or_default();
+    if members.is_empty() {
+        return;
+    }
+    let Some(snap_ref) = market.get(sym) else {
+        return;
+    };
+    let snap = snap_ref.clone();
+    drop(snap_ref);
+    let now_sec = chrono::Utc::now().timestamp();
+
+    for m in members {
+        let Some((bot_id, trade_id)) = m.split_once(':') else {
+            continue;
+        };
+        let Some(bot_ref) = bots.get(bot_id) else {
+            continue;
+        };
+        let Some(exit_plan) = bot_ref.execution.exit.clone() else {
+            continue;
+        };
+        drop(bot_ref);
+
+        let raw: Option<Vec<u8>> = redis_conn
+            .hget(key_live_trades(bot_id), trade_id)
+            .await
+            .ok()
+            .flatten();
+        let Some(bytes) = raw else {
+            continue;
+        };
+        let Ok(mut trade) = decode_bin::<LiveTrade>(&bytes) else {
+            continue;
+        };
+
+        let prev_trailing_active = trade.trailing_activated;
+        let prev_floor = trade.trailing_floor_price;
+        let prev_peak = trade.peak_price;
+        let decision = evaluate_exit_decision(&mut trade, &exit_plan, &snap, closed_tf, now_sec);
+
+        if let Some(dec) = decision {
+            // Atomic Redis lock so duplicate ticks can NEVER double-sell
+            let acquired: Option<String> = redis::cmd("SET")
+                .arg(key_close_lock(trade_id))
+                .arg("1")
+                .arg("NX")
+                .arg("EX")
+                .arg(30)
+                .query_async(redis_conn)
+                .await
+                .ok()
+                .flatten();
+            if acquired.is_none() {
+                continue;
+            }
+
+            // Clamp sell qty to real account free base balance to prevent dust INSUFFICIENT_BALANCE
+            let free_base: Option<f64> = redis_conn
+                .hget(key_account_balance(&trade.cred_id), &trade.symbol)
+                .await
+                .ok()
+                .flatten();
+            let safe_qty = match free_base {
+                Some(fb) if fb > 0.0 => dec.sell_qty.min(fb),
+                _ => dec.sell_qty,
+            };
+
+            trade.status = "CLOSING".to_string();
+            if let Some(lvl) = dec.tp_level {
+                trade.tp_filled_levels.push(lvl);
+            }
+            if let Ok(nb) = encode_bin(&trade) {
+                let _: redis::RedisResult<()> = redis_conn
+                    .hset(key_live_trades(bot_id), trade_id, nb)
+                    .await;
+            }
+
+            let short_id = trade_id.replace('-', "");
+            let exit_cid = format!("zb_{}_X", &short_id[..16]);
+            let trigger_ts_ms = chrono::Utc::now().timestamp_millis();
+            let _: redis::RedisResult<()> = redis_conn
+                .hset(
+                    KEY_CID_MAP,
+                    &exit_cid,
+                    format!("{}:{}:{}:{}", bot_id, trade_id, dec.leg, trigger_ts_ms),
+                )
+                .await;
+
+            push_db_event(
+                redis_conn,
+                serde_json::json!({
+                    "type": "ORDER_CREATED",
+                    "trade_id": trade.trade_id,
+                    "bot_id": trade.bot_id,
+                    "user_id": trade.user_id,
+                    "cred_id": trade.cred_id,
+                    "exchange": trade.exchange,
+                    "symbol": trade.symbol,
+                    "side": "SELL",
+                    "order_type": "MARKET",
+                    "leg": dec.leg,
+                    "client_order_id": exit_cid,
+                    "price": snap.price,
+                    "qty": safe_qty,
+                    "created_at": now_sec
+                }),
+            )
+            .await;
+
+            let cmd = TransporterCommand::PlaceOrder {
+                v: WIRE_VERSION,
+                trade_id: trade.trade_id.clone(),
+                bot_id: trade.bot_id.clone(),
+                user_id: trade.user_id.clone(),
+                cred_id: trade.cred_id.clone(),
+                exchange: trade.exchange.clone(),
+                symbol: trade.symbol.clone(),
+                side: "SELL".to_string(),
+                order_type: "MARKET".to_string(),
+                leg: dec.leg.clone(),
+                client_order_id: exit_cid,
+                qty: Some(safe_qty),
+                quote_qty: None,
+                price: None,
+                ts_ms: chrono::Utc::now().timestamp_millis(),
+            };
+            if let Ok(cbytes) = encode_bin(&cmd) {
+                xadd_bin(redis_conn, STREAM_TRANSPORTER_CMD, STREAM_EXEC_MAXLEN, &cbytes).await;
+            }
+            info!(
+                "🚨 [executor] Exit triggered | bot={} | {} | {} | qty={:.6}",
+                bot_id, sym, dec.reason, safe_qty
+            );
+            crate::wire::emit_bot_log(
+                redis_conn,
+                bot_id,
+                "EXIT",
+                if dec.leg == "SL" { "WARN" } else { "SUCCESS" },
+                &trade.symbol,
+                format!(
+                    "Exit triggered ({}) · {} · selling {:.6}",
+                    dec.leg, dec.reason, safe_qty
+                ),
+            )
+            .await;
+        } else if trade.trailing_activated != prev_trailing_active
+            || trade.trailing_floor_price != prev_floor
+            || (trade.peak_price - prev_peak).abs() > 1e-12
+        {
+            // Persist updated peak / trailing floor back to Redis
+            if let Ok(nb) = encode_bin(&trade) {
+                let _: redis::RedisResult<()> = redis_conn
+                    .hset(key_live_trades(bot_id), trade_id, nb)
+                    .await;
+            }
+            if trade.trailing_activated && !prev_trailing_active {
+                info!(
+                    "🎯 [executor] Trailing ACTIVATED | bot={} | {} | peak={:.6} | floor={:?}",
+                    bot_id, sym, trade.peak_price, trade.trailing_floor_price
+                );
+                push_db_event(
+                    redis_conn,
+                    serde_json::json!({
+                        "type": "TRADE_META_UPDATED",
+                        "trade_id": trade.trade_id,
+                        "meta": trade_exit_meta(&trade)
+                    }),
+                )
+                .await;
+                let floor_label = trade
+                    .trailing_floor_price
+                    .map(|f| {
+                        let locked = if trade.entry_price > 0.0 {
+                            ((f - trade.entry_price) / trade.entry_price) * 100.0
+                        } else {
+                            0.0
+                        };
+                        format!("{:.6} ({:+.2}% locked)", f, locked)
+                    })
+                    .unwrap_or_else(|| "pending".to_string());
+                crate::wire::emit_bot_log(
+                    redis_conn,
+                    bot_id,
+                    "EXIT",
+                    "SUCCESS",
+                    &trade.symbol,
+                    format!(
+                        "Trailing Stop ARMED · peak {:.6} · floor {}",
+                        trade.peak_price, floor_label
+                    ),
+                )
+                .await;
+            } else if trade.trailing_floor_price != prev_floor {
+                if let Some(floor_px) = trade.trailing_floor_price {
+                    let moved_enough = prev_floor
+                        .map(|pf| pf <= 0.0 || ((floor_px - pf) / pf).abs() >= 0.001)
+                        .unwrap_or(true);
+                    info!(
+                        "📈 [executor] Trailing floor ratcheted | bot={} | {} | {:?} -> {:.6} (peak={:.6})",
+                        bot_id, sym, prev_floor, floor_px, trade.peak_price
+                    );
+                    push_db_event(
+                        redis_conn,
+                        serde_json::json!({
+                            "type": "TRADE_META_UPDATED",
+                            "trade_id": trade.trade_id,
+                            "meta": trade_exit_meta(&trade)
+                        }),
+                    )
+                    .await;
+                    if moved_enough {
+                        let locked = if trade.entry_price > 0.0 {
+                            ((floor_px - trade.entry_price) / trade.entry_price) * 100.0
+                        } else {
+                            0.0
+                        };
+                        crate::wire::emit_bot_log(
+                            redis_conn,
+                            bot_id,
+                            "EXIT",
+                            "INFO",
+                            &trade.symbol,
+                            format!(
+                                "Trailing Stop raised -> floor {:.6} ({:+.2}% locked · peak {:.6})",
+                                floor_px, locked, trade.peak_price
+                            ),
+                        )
+                        .await;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Auto-cancel `PENDING` Limit Orders whose age exceeds `CompiledOrderSpec::Limit { ttl_secs }`.
+async fn sweep_expired_limit_orders(
+    bots: &DashMap<String, CompiledBotExec>,
+    redis_conn: &mut redis::aio::ConnectionManager,
+) {
+    let now_sec = chrono::Utc::now().timestamp();
+    let bot_specs: Vec<(String, u64)> = bots
+        .iter()
+        .filter_map(|entry| match &entry.value().execution.entry.order {
+            CompiledOrderSpec::Limit { ttl_secs, .. } => {
+                Some((entry.key().clone(), (*ttl_secs).max(5)))
+            }
+            _ => None,
+        })
+        .collect();
+
+    for (bot_id, ttl_secs) in bot_specs {
+        let Ok(raw_trades) = redis_conn
+            .hgetall::<_, HashMap<String, Vec<u8>>>(key_live_trades(&bot_id))
+            .await
+        else {
+            continue;
+        };
+        for (_, tbytes) in raw_trades {
+            let Ok(trade) = decode_bin::<LiveTrade>(&tbytes) else {
+                continue;
+            };
+            if trade.status != "PENDING" || trade.entry_order_type != "LIMIT" {
+                continue;
+            }
+            if now_sec - trade.opened_at < ttl_secs as i64 {
+                continue;
+            }
+            let lock_key = format!("zb:lock:cancel:{}", trade.entry_client_order_id);
+            let locked: Option<String> = redis::cmd("SET")
+                .arg(&lock_key)
+                .arg("1")
+                .arg("NX")
+                .arg("EX")
+                .arg(60)
+                .query_async(redis_conn)
+                .await
+                .ok()
+                .flatten();
+            if locked.is_none() {
+                continue;
+            }
+            let cmd = TransporterCommand::CancelOrder {
+                v: WIRE_VERSION,
+                trade_id: trade.trade_id.clone(),
+                bot_id: trade.bot_id.clone(),
+                user_id: trade.user_id.clone(),
+                cred_id: trade.cred_id.clone(),
+                exchange: trade.exchange.clone(),
+                symbol: trade.symbol.clone(),
+                client_order_id: trade.entry_client_order_id.clone(),
+            };
+            if let Ok(cbytes) = encode_bin(&cmd) {
+                xadd_bin(redis_conn, STREAM_TRANSPORTER_CMD, STREAM_EXEC_MAXLEN, &cbytes).await;
+                info!(
+                    "⌛ [executor] Auto-canceling expired LIMIT order {} ({}s >= {}s) | bot={} {}",
+                    trade.entry_client_order_id,
+                    now_sec - trade.opened_at,
+                    ttl_secs,
+                    trade.bot_id,
+                    trade.symbol
+                );
+            }
+        }
+    }
+}
+
+/// Handles a manual Force-Close command published from Next.js `/api/bots/trading`.
+async fn handle_force_close(
+    payload: &[u8],
+    market: &DashMap<String, MarketSnap>,
+    redis_conn: &mut redis::aio::ConnectionManager,
+) {
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(payload) else {
+        return;
+    };
+    let Some(bot_id) = val.get("bot_id").and_then(|v| v.as_str()) else {
+        return;
+    };
+    let Some(trade_id) = val.get("trade_id").and_then(|v| v.as_str()) else {
+        return;
+    };
+    let reason = val
+        .get("reason")
+        .and_then(|v| v.as_str())
+        .unwrap_or("MANUAL_CLOSE")
+        .to_string();
+
+    let raw: Option<Vec<u8>> = redis_conn
+        .hget(key_live_trades(bot_id), trade_id)
+        .await
+        .ok()
+        .flatten();
+    let Some(bytes) = raw else {
+        warn!("⚠️ [executor] Force-close ignored: live trade {}:{} not found in Redis", bot_id, trade_id);
+        return;
+    };
+    let Ok(mut trade) = decode_bin::<LiveTrade>(&bytes) else {
+        return;
+    };
+    if trade.status != "OPEN" || trade.remaining_qty <= 0.0 {
+        return;
+    }
+
+    let acquired: Option<String> = redis::cmd("SET")
+        .arg(key_close_lock(trade_id))
+        .arg("1")
+        .arg("NX")
+        .arg("EX")
+        .arg(30)
+        .query_async(redis_conn)
+        .await
+        .ok()
+        .flatten();
+    if acquired.is_none() {
+        return;
+    }
+
+    let free_base: Option<f64> = redis_conn
+        .hget(key_account_balance(&trade.cred_id), &trade.symbol)
+        .await
+        .ok()
+        .flatten();
+    let safe_qty = match free_base {
+        Some(fb) if fb > 0.0 => trade.remaining_qty.min(fb),
+        _ => trade.remaining_qty,
+    };
+
+    trade.status = "CLOSING".to_string();
+    if let Ok(nb) = encode_bin(&trade) {
+        let _: redis::RedisResult<()> = redis_conn
+            .hset(key_live_trades(bot_id), trade_id, nb)
+            .await;
+    }
+
+    let now_sec = chrono::Utc::now().timestamp();
+    let cur_px = market
+        .get(&trade.symbol)
+        .map(|s| s.price)
+        .filter(|p| *p > 0.0)
+        .unwrap_or(trade.entry_price);
+    let short_id = trade_id.replace('-', "");
+    let exit_cid = format!("zb_{}_M", &short_id[..16]);
+    let trigger_ts_ms = chrono::Utc::now().timestamp_millis();
+    let _: redis::RedisResult<()> = redis_conn
+        .hset(
+            KEY_CID_MAP,
+            &exit_cid,
+            format!("{}:{}:{}:{}", bot_id, trade_id, reason, trigger_ts_ms),
+        )
+        .await;
+
+    push_db_event(
+        redis_conn,
+        serde_json::json!({
+            "type": "ORDER_CREATED",
+            "trade_id": trade.trade_id,
+            "bot_id": trade.bot_id,
+            "user_id": trade.user_id,
+            "cred_id": trade.cred_id,
+            "exchange": trade.exchange,
+            "symbol": trade.symbol,
+            "side": "SELL",
+            "order_type": "MARKET",
+            "leg": reason,
+            "client_order_id": exit_cid,
+            "price": cur_px,
+            "qty": safe_qty,
+            "created_at": now_sec
+        }),
+    )
+    .await;
+
+    let cmd = TransporterCommand::PlaceOrder {
+        v: WIRE_VERSION,
+        trade_id: trade.trade_id.clone(),
+        bot_id: trade.bot_id.clone(),
+        user_id: trade.user_id.clone(),
+        cred_id: trade.cred_id.clone(),
+        exchange: trade.exchange.clone(),
+        symbol: trade.symbol.clone(),
+        side: "SELL".to_string(),
+        order_type: "MARKET".to_string(),
+        leg: reason.clone(),
+        client_order_id: exit_cid,
+        qty: Some(safe_qty),
+        quote_qty: None,
+        price: None,
+        ts_ms: chrono::Utc::now().timestamp_millis(),
+    };
+    if let Ok(cbytes) = encode_bin(&cmd) {
+        xadd_bin(redis_conn, STREAM_TRANSPORTER_CMD, STREAM_EXEC_MAXLEN, &cbytes).await;
+        info!(
+            "🛑 [executor] Dispatched MANUAL Force-Close SELL | bot={} | {} qty={:.6} reason={}",
+            bot_id, trade.symbol, safe_qty, reason
+        );
+        crate::wire::emit_bot_log(
+            redis_conn,
+            bot_id,
+            "EXIT",
+            "WARN",
+            &trade.symbol,
+            format!("Manual Force-Close MARKET SELL dispatched (qty {:.6})", safe_qty),
+        )
+        .await;
+    }
+}
+
+/// Re-evaluates SL, TP ladder, and Time-Stop TTL on all currently `OPEN` trades
+/// whenever a bot's Execution workflow is edited and hot-reloaded.
+async fn rearm_open_trades_for_bots(
+    bots: &DashMap<String, CompiledBotExec>,
+    market: &DashMap<String, MarketSnap>,
+    redis_conn: &mut redis::aio::ConnectionManager,
+) {
+    let plans: Vec<(String, Option<CompiledExitPlan>)> = bots
+        .iter()
+        .map(|e| (e.key().clone(), e.value().execution.exit.clone()))
+        .collect();
+
+    for (bot_id, exit_opt) in plans {
+        let all_trades: HashMap<String, Vec<u8>> = redis_conn
+            .hgetall(key_live_trades(&bot_id))
+            .await
+            .unwrap_or_default();
+        if all_trades.is_empty() {
+            continue;
+        }
+
+        for (trade_id, raw) in all_trades {
+            let Ok(mut trade) = decode_bin::<LiveTrade>(&raw) else {
+                continue;
+            };
+            if trade.status != "OPEN" || trade.entry_price <= 0.0 {
+                continue;
+            }
+
+            let snap = market
+                .get(&trade.symbol)
+                .map(|s| s.clone())
+                .unwrap_or_default();
+
+            let prev_sl = trade.stop_loss_price;
+            let prev_ttl = trade.ttl_deadline;
+            let prev_tps: Vec<(u8, i64, Option<i64>)> = trade
+                .take_profits
+                .iter()
+                .map(|t| {
+                    (
+                        t.level,
+                        (t.price * 1e8).round() as i64,
+                        t.alloc_pct.map(|p| (p * 100.0).round() as i64),
+                    )
+                })
+                .collect();
+
+            if let Some(exit) = &exit_opt {
+                // 1. Stop-Loss
+                trade.stop_loss_price = exit.stop_loss_ast.as_ref().and_then(|ast| {
+                    snap.eval_math(ast, trade.entry_price)
+                        .filter(|px| *px > 0.0 && px.is_finite())
+                });
+
+                // 2. Time-Stop TTL (anchored to trade.opened_at)
+                trade.ttl_deadline = exit
+                    .time_stop
+                    .as_ref()
+                    .map(|ts| trade.opened_at + ts.ttl_secs);
+
+                // 3. Take-Profit ladder
+                match &exit.take_profit {
+                    CompiledTakeProfit::TargetSell {
+                        from_signal,
+                        fallback_targets,
+                    } => {
+                        if !*from_signal || trade.take_profits.is_empty() {
+                            trade.take_profits = fallback_targets
+                                .iter()
+                                .filter_map(|t| {
+                                    snap.eval_math(&t.ast, trade.entry_price)
+                                        .filter(|px| *px > 0.0 && px.is_finite())
+                                        .map(|px| SignalTarget {
+                                            level: t.level,
+                                            price: px,
+                                            alloc_pct: t.alloc_pct,
+                                        })
+                                })
+                                .collect();
+                        }
+                    }
+                    CompiledTakeProfit::None
+                    | CompiledTakeProfit::TrailingStop { .. }
+                    | CompiledTakeProfit::IndicatorExit { .. } => {
+                        trade.take_profits.clear();
+                    }
+                }
+            } else {
+                trade.stop_loss_price = None;
+                trade.ttl_deadline = None;
+                trade.take_profits.clear();
+            }
+
+            let next_tps: Vec<(u8, i64, Option<i64>)> = trade
+                .take_profits
+                .iter()
+                .map(|t| {
+                    (
+                        t.level,
+                        (t.price * 1e8).round() as i64,
+                        t.alloc_pct.map(|p| (p * 100.0).round() as i64),
+                    )
+                })
+                .collect();
+
+            let sl_changed = match (prev_sl, trade.stop_loss_price) {
+                (Some(a), Some(b)) => (a - b).abs() > 1e-10,
+                (None, None) => false,
+                _ => true,
+            };
+            let changed = sl_changed || prev_ttl != trade.ttl_deadline || prev_tps != next_tps;
+
+            if changed {
+                if let Ok(nb) = encode_bin(&trade) {
+                    let _: redis::RedisResult<()> = redis_conn
+                        .hset(key_live_trades(&bot_id), &trade_id, nb)
+                        .await;
+                }
+                push_db_event(
+                    redis_conn,
+                    serde_json::json!({
+                        "type": "TRADE_META_UPDATED",
+                        "trade_id": trade.trade_id,
+                        "meta": trade_exit_meta(&trade)
+                    }),
+                )
+                .await;
+
+                let tp_summary = if trade.take_profits.is_empty() {
+                    "none".to_string()
+                } else {
+                    trade
+                        .take_profits
+                        .iter()
+                        .map(|t| format!("TP{}={:.6}({:.0}%)", t.level, t.price, t.alloc_pct.unwrap_or(100.0)))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                info!(
+                    "🔄 [executor] Re-armed OPEN trade {} | bot={} | SL={:?} | TPs=[{}] | TTL={:?}",
+                    trade.symbol, bot_id, trade.stop_loss_price, tp_summary, trade.ttl_deadline
+                );
+                crate::wire::emit_bot_log(
+                    redis_conn,
+                    &bot_id,
+                    "EXIT",
+                    "INFO",
+                    &trade.symbol,
+                    format!(
+                        "Workflow updated — re-armed SL={:?} · TPs=[{}] · TTL={:?}",
+                        trade.stop_loss_price, tp_summary, trade.ttl_deadline
+                    ),
+                )
+                .await;
+            }
+        }
+    }
+}
 
 pub async fn run() {
     let redis_url = env::var("REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379/0".to_string());
-    let actors = UserActorPool::new();
     let client = redis::Client::open(redis_url.as_str()).expect("Invalid REDIS_URL");
+    let mut cmd_conn = client
+        .get_connection_manager()
+        .await
+        .expect("Failed to connect Redis");
+
+    let bots: Arc<DashMap<String, CompiledBotExec>> = Arc::new(DashMap::new());
+    let market: Arc<DashMap<String, MarketSnap>> = Arc::new(DashMap::new());
+    load_all_bot_execs(&mut cmd_conn, &bots).await;
+
+    info!(
+        "⚡ [ZADBOLT executor] Pure-Redis Strategy Brain ready | bots={}",
+        bots.len()
+    );
+
+    // Durable Redis Stream consumer for FillEvents (`zb:xstream:exec:fills`) — zero missed fills on restart.
+    // IMPORTANT: Uses its own dedicated Redis connection so `XREADGROUP BLOCK` NEVER stalls `cmd_conn`.
+    {
+        let f_client = client.clone();
+        let mut ack_conn = cmd_conn.clone();
+        let bots_f = Arc::clone(&bots);
+        let market_f = Arc::clone(&market);
+        tokio::spawn(async move {
+            const GRP: &str = "executors";
+            const CONSUMER: &str = "executor_1";
+            let mut stream_conn = match f_client.get_connection_manager().await {
+                Ok(c) => c,
+                Err(e) => {
+                    error!("❌ [executor] Dedicated fill-stream Redis connect failed: {}", e);
+                    return;
+                }
+            };
+            xgroup_ensure(&mut stream_conn, STREAM_EXEC_FILLS, GRP).await;
+            let mut draining_pending = true;
+            info!(
+                "⚡ [executor] Consuming durable Redis Stream {} (group={})",
+                STREAM_EXEC_FILLS, GRP
+            );
+            loop {
+                let start_id = if draining_pending { "0" } else { ">" };
+                let block_ms = if draining_pending { 0 } else { 2000 };
+                match xread_group_bytes(
+                    &mut stream_conn,
+                    STREAM_EXEC_FILLS,
+                    GRP,
+                    CONSUMER,
+                    "data",
+                    start_id,
+                    50,
+                    block_ms,
+                )
+                .await
+                {
+                    Ok(entries) if !entries.is_empty() => {
+                        let mut acked: Vec<String> = Vec::with_capacity(entries.len());
+                        for (entry_id, bytes) in entries {
+                            if let Ok(fill) = decode_bin::<FillEvent>(&bytes) {
+                                if fill.v == WIRE_VERSION {
+                                    handle_fill_event(fill, &bots_f, &market_f, &mut ack_conn).await;
+                                }
+                            }
+                            acked.push(entry_id);
+                        }
+                        xack_ids(&mut ack_conn, STREAM_EXEC_FILLS, GRP, &acked).await;
+                    }
+                    Ok(_) => {
+                        if draining_pending {
+                            draining_pending = false;
+                        }
+                    }
+                    Err(e) => {
+                        warn!("⚠️ [executor] Fill XREADGROUP error: {}", e);
+                        xgroup_ensure(&mut stream_conn, STREAM_EXEC_FILLS, GRP).await;
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                    }
+                }
+            }
+        });
+    }
 
     loop {
         let mut pubsub = match client.get_async_pubsub().await {
             Ok(p) => p,
             Err(e) => {
-                error!(
-                    "❌ [executor] PubSub connect failed: {}. Retrying in 2s...",
-                    e
-                );
-                tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
+                error!("❌ [executor] PubSub connect failed: {}. Retrying in 2s...", e);
+                tokio::time::sleep(Duration::from_secs(2)).await;
                 continue;
             }
         };
 
-        let _ = pubsub.subscribe(CH_EXECUTION_INTENTS).await;
-        info!(
-            "⚡ [ZADBOLT executor] Per-user actor pool ready on {}",
-            CH_EXECUTION_INTENTS
-        );
+        for ch in [
+            CH_BOTS_EXEC_UPDATED,
+            CH_EXECUTION_INTENTS,
+            CH_FORCE_CLOSE,
+            CH_PRICE_UPDATES,
+            CH_KLINES_CLOSED,
+            CH_INDEX_UPDATES,
+        ] {
+            let _ = pubsub.subscribe(ch).await;
+        }
 
         let mut stream = pubsub.on_message();
-        while let Some(msg) = stream.next().await {
-            let bytes: Vec<u8> = match msg.get_payload() {
-                Ok(b) => b,
-                Err(_) => continue,
+        let mut limit_sweep_iv = tokio::time::interval(Duration::from_secs(10));
+        limit_sweep_iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        loop {
+            let msg = tokio::select! {
+                _ = limit_sweep_iv.tick() => {
+                    sweep_expired_limit_orders(&bots, &mut cmd_conn).await;
+                    continue;
+                }
+                maybe_msg = stream.next() => match maybe_msg {
+                    Some(m) => m,
+                    None => break,
+                }
             };
-            if let Ok(intent) = decode_bin::<ExecutionIntent>(&bytes) {
-                if intent.v == WIRE_VERSION {
-                    actors.dispatch(intent).await;
+            let ch = msg.get_channel_name();
+            let payload = msg.get_payload_bytes();
+
+            if ch == CH_BOTS_EXEC_UPDATED {
+                load_all_bot_execs(&mut cmd_conn, &bots).await;
+                rearm_open_trades_for_bots(&bots, &market, &mut cmd_conn).await;
+                continue;
+            }
+            if ch == CH_EXECUTION_INTENTS {
+                if let Ok(intent) = decode_bin::<BotSignalIntent>(payload) {
+                    if intent.v == WIRE_VERSION {
+                        handle_signal_intent(intent, &bots, &market, &mut cmd_conn).await;
+                    }
+                }
+                continue;
+            }
+            if ch == CH_FORCE_CLOSE {
+                handle_force_close(payload, &market, &mut cmd_conn).await;
+                continue;
+            }
+            if ch == CH_PRICE_UPDATES {
+                if let Ok(tick) = decode_bin::<PriceTick>(payload) {
+                    let sym = tick.symbol.to_uppercase().trim_end_matches("USDT").to_string();
+                    let mid = (tick.bid + tick.ask) * 0.5;
+                    let mut entry = market.entry(sym.clone()).or_default();
+                    entry.price = mid;
+                    entry.bid = tick.bid;
+                    entry.ask = tick.ask;
+                    drop(entry);
+                    check_open_trades_for_symbol(&sym, None, &bots, &market, &mut cmd_conn).await;
+                }
+                continue;
+            }
+            if ch == CH_KLINES_CLOSED {
+                if let Ok(ev) = decode_bin::<KlineClosedEvent>(payload) {
+                    let sym = ev.symbol.to_uppercase().trim_end_matches("USDT").to_string();
+                    let mut entry = market.entry(sym.clone()).or_default();
+                    entry.price = ev.bar.close;
+                    entry.klines.insert(ev.tf, ev.bar);
+                    drop(entry);
+                    check_open_trades_for_symbol(&sym, Some(ev.tf), &bots, &market, &mut cmd_conn).await;
+                }
+                continue;
+            }
+            if ch == CH_INDEX_UPDATES {
+                if let Ok(frame) = decode_bin::<TimeframeFrame>(payload) {
+                    let sym = frame.symbol.to_uppercase().trim_end_matches("USDT").to_string();
+                    let tf = frame.tf;
+                    let mut entry = market.entry(sym.clone()).or_default();
+                    entry.price = frame.close_price;
+                    if let Some(prev) = entry.frames.insert(tf, frame) {
+                        entry.prev_frames.insert(tf, prev);
+                    }
+                    drop(entry);
+                    check_open_trades_for_symbol(&sym, Some(tf), &bots, &market, &mut cmd_conn).await;
                 }
             }
         }
 
         warn!("⚠️ [executor] PubSub disconnected. Reconnecting in 2s...");
-        tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_trade(entry: f64) -> LiveTrade {
+        LiveTrade {
+            trade_id: "t1".to_string(),
+            bot_id: "b1".to_string(),
+            user_id: "u1".to_string(),
+            cred_id: "c1".to_string(),
+            exchange: "binance".to_string(),
+            symbol: "SOL".to_string(),
+            side: "BUY".to_string(),
+            status: "OPEN".to_string(),
+            entry_order_type: "MARKET".to_string(),
+            entry_client_order_id: "zb_1_E".to_string(),
+            entry_price: entry,
+            gross_qty: 1.0,
+            net_qty: 0.999,
+            remaining_qty: 0.999,
+            notional_usdt: entry,
+            fee_usdt: 0.1,
+            stop_loss_price: Some(entry * 0.985),
+            take_profits: vec![],
+            tp_filled_levels: vec![],
+            trailing_activated: false,
+            trailing_floor_price: None,
+            peak_price: entry,
+            opened_at: 1000,
+            ttl_deadline: Some(4600),
+        }
+    }
+
+    #[test]
+    fn hard_sl_takes_priority_and_fixed_staircase_trails() {
+        let mut t = sample_trade(100.0);
+        let plan = CompiledExitPlan {
+            take_profit: CompiledTakeProfit::TrailingStop {
+                mode: TrailingStopMode::FixedStaircase {
+                    rungs_pct: vec![1.0, 2.0, 3.0],
+                },
+                activation_step_pct: 1.0,
+                use_initial_stop: true,
+                timing: ExitCheckTiming::Tick,
+                candle_tf: TimeframeId::M1,
+            },
+            stop_loss_ast: None,
+            time_stop: Some(crate::workflow::exec_ir::CompiledTimeStop {
+                ttl_secs: 3600,
+                condition: TtlCondition::ExitIfUnderwater,
+            }),
+            smart_exit_slots: vec![],
+        };
+
+        // Price climbs to 102.5 (+2.5%) -> activates and locks floor at +1.0% (101.0)
+        let snap_up = MarketSnap { price: 102.5, bid: 102.5, ask: 102.5, ..Default::default() };
+        assert!(evaluate_exit_decision(&mut t, &plan, &snap_up, None, 1100).is_none());
+        assert!(t.trailing_activated);
+        assert!((t.trailing_floor_price.unwrap() - 101.0).abs() < 1e-6);
+
+        // Price pulls back to 100.9 -> triggers TRAILING_STOP
+        let snap_pull = MarketSnap { price: 100.9, bid: 100.9, ask: 100.9, ..Default::default() };
+        let dec = evaluate_exit_decision(&mut t, &plan, &snap_pull, None, 1200).unwrap();
+        assert_eq!(dec.leg, "TRAILING");
+
+        // Hard SL check on fresh trade
+        let mut t2 = sample_trade(100.0);
+        let snap_sl = MarketSnap { price: 98.4, bid: 98.4, ask: 98.4, ..Default::default() };
+        let dec2 = evaluate_exit_decision(&mut t2, &plan, &snap_sl, None, 1200).unwrap();
+        assert_eq!(dec2.leg, "SL");
+
+        // TTL EXIT_IF_UNDERWATER: does NOT exit in profit, DOES exit underwater
+        let mut t3 = sample_trade(100.0);
+        let snap_profit = MarketSnap { price: 100.5, bid: 100.5, ask: 100.5, ..Default::default() };
+        assert!(evaluate_exit_decision(&mut t3, &plan, &snap_profit, None, 5000).is_none());
+        let snap_loss = MarketSnap { price: 99.5, bid: 99.5, ask: 99.5, ..Default::default() };
+        let dec3 = evaluate_exit_decision(&mut t3, &plan, &snap_loss, None, 5000).unwrap();
+        assert_eq!(dec3.leg, "TIME_STOP");
+    }
+
+    #[test]
+    fn merge_average_dca_recalculates_blended_entry_price() {
+        let mut trade = sample_trade(100.0);
+        trade.net_qty = 1.0;
+        trade.remaining_qty = 1.0;
+        // Initial trade: 1.0 qty @ $100.00 -> add 3.0 qty @ $90.00 -> blended avg = $92.50
+        apply_blended_dca_fill(&mut trade, 90.0, 3.0, 3.0, 0.27);
+        assert!((trade.entry_price - 92.5).abs() < 1e-6);
+        assert!((trade.net_qty - 4.0).abs() < 1e-6);
+        assert!((trade.remaining_qty - 4.0).abs() < 1e-6);
     }
 }

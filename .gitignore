@@ -3,14 +3,24 @@
 **/*.rs.bk
 *.pdb
 
-# Environment & secrets
+# Environment & secrets (NEVER commit!)
 .env
-.env.local
-.env.*.local
+.env.*
 !.env.example
+*.pem
+*.key
+*service-account*.json
 
-# Logs & OS files
+# Logs & runtime
 *.log
+logs/
+
+# OS & Editor
 .DS_Store
 Thumbs.db
-
+.vscode/
+.idea/
+*.swp
+*.swo
+*.tmp
+*.bak

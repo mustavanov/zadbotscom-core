@@ -1,29 +1,721 @@
+use crate::crypto::{decrypt_credential_envelope, hmac_sha256_hex, CredentialEnvelope, DecryptedCred};
+use crate::wire::{
+    decode_bin, encode_bin, key_cred_envelope, key_price, xack_ids, xadd_bin, xadd_json,
+    xgroup_ensure, xread_group_bytes, FillEvent, PriceTick, SymbolFilter, TransporterCommand,
+    CH_BOTS_EXEC_UPDATED, KEY_EXCHANGE_FILTERS_BINANCE, KEY_QUEUE_TRANSPORTER, STREAM_DB_EVENTS,
+    STREAM_DB_MAXLEN, STREAM_EXEC_FILLS, STREAM_EXEC_MAXLEN, STREAM_TRANSPORTER_CMD, WIRE_VERSION,
+};
+use dashmap::DashMap;
+use futures_util::StreamExt;
+use redis::AsyncCommands;
+use reqwest::Client;
+use serde_json::Value;
 use std::env;
-use std::time::Duration;
-use tracing::info;
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tracing::{error, info, warn};
+
+static BINANCE_TIME_OFFSET_MS: AtomicI64 = AtomicI64::new(0);
+
+async fn sync_binance_time_offset() {
+    let url = format!("{}/api/v3/time", binance_rest_base());
+    let http = Client::new();
+    let local_before = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    if let Ok(resp) = http.get(&url).send().await {
+        if let Ok(json) = resp.json::<Value>().await {
+            if let Some(server_ms) = json.get("serverTime").and_then(|v| v.as_i64()) {
+                let local_after = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis() as i64;
+                let offset = server_ms - (local_before + local_after) / 2;
+                BINANCE_TIME_OFFSET_MS.store(offset, Ordering::Relaxed);
+                info!("🕒 [transporter] Synced Binance clock offset: {}ms", offset);
+            }
+        }
+    }
+}
+
+fn synced_binance_ts_ms() -> u64 {
+    let local = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let offset = BINANCE_TIME_OFFSET_MS.load(Ordering::Relaxed);
+    (local + offset).max(0) as u64
+}
+
+/// Round `value` down to the nearest multiple of `step` (Binance LOT_SIZE / PRICE_FILTER).
+pub fn floor_to_step(value: f64, step: f64) -> f64 {
+    if !value.is_finite() || value <= 0.0 || !step.is_finite() || step <= 0.0 {
+        return value;
+    }
+    let precision = ((-step.log10()).ceil().max(0.0) as i32).min(12);
+    let factor = 10f64.powi(precision);
+    let stepped = (value / step).floor() * step;
+    (stepped * factor).round() / factor
+}
+
+pub fn format_step_str(value: f64, step: f64) -> String {
+    let rounded = floor_to_step(value, step);
+    let decimals = if step > 0.0 && step < 1.0 {
+        ((-step.log10()).ceil().max(0.0) as usize).min(10)
+    } else {
+        0
+    };
+    let s = format!("{:.*}", decimals, rounded);
+    if s.contains('.') {
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    } else {
+        s
+    }
+}
+
+struct EgressPool {
+    clients: Vec<Client>,
+}
+
+impl EgressPool {
+    fn from_env() -> Self {
+        let mut clients = Vec::new();
+        if let Ok(raw) = env::var("EGRESS_IP_POOL") {
+            for part in raw.split(',') {
+                let trimmed = part.trim();
+                if let Ok(ip) = trimmed.parse::<IpAddr>() {
+                    if let Ok(c) = Client::builder()
+                        .local_address(ip)
+                        .tcp_keepalive(Duration::from_secs(60))
+                        .timeout(Duration::from_secs(10))
+                        .build()
+                    {
+                        clients.push(c);
+                    }
+                }
+            }
+        }
+        if clients.is_empty() {
+            clients.push(
+                Client::builder()
+                    .tcp_keepalive(Duration::from_secs(60))
+                    .timeout(Duration::from_secs(10))
+                    .build()
+                    .expect("Failed to build reqwest client"),
+            );
+        }
+        Self { clients }
+    }
+
+    fn client_for(&self, cred_id: &str) -> &Client {
+        if self.clients.len() == 1 {
+            return &self.clients[0];
+        }
+        let mut h: u64 = 14695981039346656037;
+        for b in cred_id.as_bytes() {
+            h ^= *b as u64;
+            h = h.wrapping_mul(1099511628211);
+        }
+        let idx = (h as usize) % self.clients.len();
+        &self.clients[idx]
+    }
+}
+
+fn binance_rest_base() -> String {
+    env::var("BINANCE_REST_BASE").unwrap_or_else(|_| "https://api.binance.com".to_string())
+}
+
+async fn resolve_cred(
+    cred_id: &str,
+    cache: &DashMap<String, DecryptedCred>,
+    redis_conn: &mut redis::aio::ConnectionManager,
+) -> Result<DecryptedCred, String> {
+    if let Some(c) = cache.get(cred_id) {
+        return Ok(c.clone());
+    }
+    let raw: Option<Vec<u8>> = redis_conn
+        .get(key_cred_envelope(cred_id))
+        .await
+        .map_err(|e| format!("Redis GET cred error: {}", e))?;
+    let bytes = raw.ok_or_else(|| format!("Credential '{}' not found in Redis", cred_id))?;
+    let env_obj: CredentialEnvelope =
+        decode_bin(&bytes).map_err(|e| format!("Credential decode error: {}", e))?;
+    let decrypted = decrypt_credential_envelope(&env_obj)?;
+    cache.insert(cred_id.to_string(), decrypted.clone());
+    Ok(decrypted)
+}
+
+async fn load_symbol_filter(
+    symbol: &str,
+    redis_conn: &mut redis::aio::ConnectionManager,
+) -> Option<SymbolFilter> {
+    let pair = format!("{}USDT", symbol.to_uppercase().trim_end_matches("USDT"));
+    let raw: Option<Vec<u8>> = redis_conn
+        .hget(KEY_EXCHANGE_FILTERS_BINANCE, &pair)
+        .await
+        .ok()
+        .flatten();
+    raw.and_then(|b| decode_bin::<SymbolFilter>(&b).ok())
+}
+
+async fn publish_sync_reject(
+    redis_conn: &mut redis::aio::ConnectionManager,
+    cred_id: &str,
+    exchange: &str,
+    symbol: &str,
+    client_order_id: &str,
+    side: &str,
+    err_msg: String,
+) {
+    let ev = FillEvent {
+        v: WIRE_VERSION,
+        cred_id: cred_id.to_string(),
+        exchange: exchange.to_string(),
+        symbol: symbol.to_string(),
+        client_order_id: client_order_id.to_string(),
+        exchange_order_id: String::new(),
+        side: side.to_string(),
+        status: "REJECTED".to_string(),
+        executed_price: 0.0,
+        gross_qty: 0.0,
+        net_qty: 0.0,
+        fee_usdt: 0.0,
+        error_msg: Some(err_msg),
+        ts_ms: chrono::Utc::now().timestamp_millis(),
+    };
+    if let Ok(bytes) = encode_bin(&ev) {
+        xadd_bin(redis_conn, STREAM_EXEC_FILLS, STREAM_EXEC_MAXLEN, &bytes).await;
+    }
+    // Also mark the Postgres order row REJECTED via `db_worker` so it never stays stuck in PENDING
+    if let Ok(db_ev) = serde_json::to_string(&serde_json::json!({
+        "type": "ORDER_UPDATED",
+        "client_order_id": client_order_id,
+        "exchange_order_id": "",
+        "status": "REJECTED",
+        "executed_qty": 0.0,
+        "avg_price": 0.0,
+        "fee_usdt": 0.0,
+        "updated_at": chrono::Utc::now().timestamp()
+    })) {
+        xadd_json(redis_conn, STREAM_DB_EVENTS, STREAM_DB_MAXLEN, &db_ev).await;
+    }
+}
+
+async fn execute_command(
+    cmd: TransporterCommand,
+    egress: Arc<EgressPool>,
+    cred_cache: Arc<DashMap<String, DecryptedCred>>,
+    mut redis_conn: redis::aio::ConnectionManager,
+) {
+    match cmd {
+        TransporterCommand::PlaceOrder {
+            trade_id,
+            bot_id,
+            user_id,
+            cred_id,
+            exchange,
+            symbol,
+            side,
+            order_type,
+            leg,
+            client_order_id,
+            qty,
+            quote_qty,
+            price,
+            ts_ms,
+            ..
+        } => {
+            // Freshness guard: never execute stale ENTRY orders after a prolonged restart,
+            // while EXIT/TP/SL/MANUAL_CLOSE commands ALWAYS execute to protect open positions.
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            if leg.eq_ignore_ascii_case("ENTRY") && ts_ms > 0 && now_ms - ts_ms > 30_000 {
+                warn!(
+                    "⏱️ [transporter] Skipped stale ENTRY {} {} (age={}ms) | cid={}",
+                    side,
+                    symbol,
+                    now_ms - ts_ms,
+                    client_order_id
+                );
+                publish_sync_reject(
+                    &mut redis_conn,
+                    &cred_id,
+                    &exchange,
+                    &symbol,
+                    &client_order_id,
+                    &side,
+                    "STALE_ORDER_EXPIRED".to_string(),
+                )
+                .await;
+                return;
+            }
+            let cred = match resolve_cred(&cred_id, &cred_cache, &mut redis_conn).await {
+                Ok(c) => c,
+                Err(e) => {
+                    error!("❌ [transporter] Cred resolve failed for {}: {}", cred_id, e);
+                    publish_sync_reject(
+                        &mut redis_conn,
+                        &cred_id,
+                        &exchange,
+                        &symbol,
+                        &client_order_id,
+                        &side,
+                        e,
+                    )
+                    .await;
+                    return;
+                }
+            };
+
+            let pair = format!("{}USDT", symbol.to_uppercase().trim_end_matches("USDT"));
+            let filter = load_symbol_filter(&symbol, &mut redis_conn).await;
+            let step_size = filter.as_ref().map(|f| f.step_size).unwrap_or(0.0001);
+            let tick_size = filter.as_ref().map(|f| f.tick_size).unwrap_or(0.0001);
+
+            let ts = synced_binance_ts_ms();
+
+            let mut params = vec![
+                format!("symbol={}", pair),
+                format!("side={}", side.to_uppercase()),
+                format!("type={}", order_type.to_uppercase()),
+                format!("newClientOrderId={}", client_order_id),
+                format!("recvWindow=5000"),
+                format!("timestamp={}", ts),
+            ];
+
+            if order_type.eq_ignore_ascii_case("LIMIT") {
+                params.push("timeInForce=GTC".to_string());
+                if let Some(p) = price {
+                    params.push(format!("price={}", format_step_str(p, tick_size)));
+                }
+                if let Some(q) = qty {
+                    params.push(format!("quantity={}", format_step_str(q, step_size)));
+                }
+            } else if side.eq_ignore_ascii_case("BUY") {
+                if let Some(qq) = quote_qty {
+                    params.push(format!("quoteOrderQty={:.2}", qq));
+                } else if let Some(q) = qty {
+                    params.push(format!("quantity={}", format_step_str(q, step_size)));
+                }
+            } else if let Some(q) = qty {
+                params.push(format!("quantity={}", format_step_str(q, step_size)));
+            }
+
+            let qs = params.join("&");
+            let sig = hmac_sha256_hex(&cred.api_secret, &qs);
+            let url = format!("{}/api/v3/order?{}&signature={}", binance_rest_base(), qs, sig);
+
+            let http = egress.client_for(&cred_id);
+            match http
+                .post(&url)
+                .header("X-MBX-APIKEY", &cred.api_key)
+                .send()
+                .await
+            {
+                Ok(resp) => {
+                    let status_code = resp.status();
+                    let body_text = resp.text().await.unwrap_or_default();
+                    if status_code.is_success() {
+                        let parsed_body = serde_json::from_str::<Value>(&body_text).ok();
+                        let ex_oid = parsed_body
+                            .as_ref()
+                            .and_then(|v| v.get("orderId").map(|id| id.to_string()))
+                            .unwrap_or_default();
+                        info!(
+                            "🚚 [transporter] Placed {} {} {} ({}) | bot={} | cid={} | oid={}",
+                            side, order_type, pair, leg, bot_id, client_order_id, ex_oid
+                        );
+                        crate::wire::emit_bot_log(
+                            &mut redis_conn,
+                            &bot_id,
+                            "ORDER",
+                            "INFO",
+                            &symbol,
+                            format!(
+                                "Exchange accepted {} {} ({}) · oid={}",
+                                side, order_type, leg, ex_oid
+                            ),
+                        )
+                        .await;
+                        if let Ok(ev) = serde_json::to_string(&serde_json::json!({
+                            "type": "ORDER_SUBMITTED",
+                            "trade_id": trade_id,
+                            "bot_id": bot_id,
+                            "user_id": user_id,
+                            "cred_id": cred_id,
+                            "client_order_id": client_order_id,
+                            "exchange_order_id": ex_oid,
+                            "updated_at": chrono::Utc::now().timestamp()
+                        })) {
+                            xadd_json(&mut redis_conn, STREAM_DB_EVENTS, STREAM_DB_MAXLEN, &ev).await;
+                        }
+
+                        // Synchronous fill fast-path: Binance POST /api/v3/order (FULL response) already
+                        // includes status, executedQty, cummulativeQuoteQty, and fills[] for MARKET &
+                        // immediately-filled LIMIT orders. Publishing FillEvent here guarantees instant
+                        // executor state transitions (PENDING -> OPEN -> Exit Engine armed) even if the
+                        // User Data Stream WebSocket is disconnected or delayed. (executor deduplicates
+                        // via KEY_CID_MAP deletion on FILLED.)
+                        if let Some(ref v) = parsed_body {
+                            let ex_status = v
+                                .get("status")
+                                .and_then(|s| s.as_str())
+                                .unwrap_or("")
+                                .to_uppercase();
+                            let executed_qty = v
+                                .get("executedQty")
+                                .and_then(|s| s.as_str())
+                                .and_then(|x| x.parse::<f64>().ok())
+                                .unwrap_or(0.0);
+                            let cum_quote = v
+                                .get("cummulativeQuoteQty")
+                                .and_then(|s| s.as_str())
+                                .and_then(|x| x.parse::<f64>().ok())
+                                .unwrap_or(0.0);
+                            if matches!(ex_status.as_str(), "FILLED" | "PARTIALLY_FILLED")
+                                && executed_qty > 0.0
+                            {
+                                let base_sym = symbol.to_uppercase().trim_end_matches("USDT").to_string();
+                                let mut avg_px = if cum_quote > 0.0 {
+                                    cum_quote / executed_qty
+                                } else {
+                                    0.0
+                                };
+                                let mut fee_usdt = 0.0f64;
+                                let mut base_comm_qty = 0.0f64;
+
+                                if let Some(fills) = v.get("fills").and_then(|f| f.as_array()) {
+                                    let mut notional_sum = 0.0f64;
+                                    let mut qty_sum = 0.0f64;
+                                    for f in fills {
+                                        let fp = f
+                                            .get("price")
+                                            .and_then(|s| s.as_str())
+                                            .and_then(|x| x.parse::<f64>().ok())
+                                            .unwrap_or(0.0);
+                                        let fq = f
+                                            .get("qty")
+                                            .and_then(|s| s.as_str())
+                                            .and_then(|x| x.parse::<f64>().ok())
+                                            .unwrap_or(0.0);
+                                        let fc = f
+                                            .get("commission")
+                                            .and_then(|s| s.as_str())
+                                            .and_then(|x| x.parse::<f64>().ok())
+                                            .unwrap_or(0.0);
+                                        let fa = f
+                                            .get("commissionAsset")
+                                            .and_then(|s| s.as_str())
+                                            .unwrap_or("")
+                                            .to_uppercase();
+                                        if fp > 0.0 && fq > 0.0 {
+                                            notional_sum += fp * fq;
+                                            qty_sum += fq;
+                                        }
+                                        if fc > 0.0 {
+                                            if fa == "USDT" || fa == "USDC" {
+                                                fee_usdt += fc;
+                                            } else if fa == base_sym {
+                                                base_comm_qty += fc;
+                                                if fp > 0.0 {
+                                                    fee_usdt += fc * fp;
+                                                }
+                                            } else if !fa.is_empty() {
+                                                let px_raw: Option<Vec<u8>> = redis_conn
+                                                    .get(key_price("binance", &fa))
+                                                    .await
+                                                    .ok()
+                                                    .flatten();
+                                                let mid = px_raw
+                                                    .and_then(|b| decode_bin::<PriceTick>(&b).ok())
+                                                    .map(|t| (t.bid + t.ask) * 0.5)
+                                                    .unwrap_or(0.0);
+                                                if mid > 0.0 && mid.is_finite() {
+                                                    fee_usdt += fc * mid;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if qty_sum > 0.0 && notional_sum > 0.0 {
+                                        avg_px = notional_sum / qty_sum;
+                                    }
+                                }
+
+                                let net_qty = if side.eq_ignore_ascii_case("BUY") {
+                                    (executed_qty - base_comm_qty).max(0.0)
+                                } else {
+                                    executed_qty
+                                };
+
+                                let fill = FillEvent {
+                                    v: WIRE_VERSION,
+                                    cred_id: cred_id.clone(),
+                                    exchange: exchange.clone(),
+                                    symbol: base_sym,
+                                    client_order_id: client_order_id.clone(),
+                                    exchange_order_id: ex_oid.clone(),
+                                    side: side.to_uppercase(),
+                                    status: ex_status.clone(),
+                                    executed_price: avg_px,
+                                    gross_qty: executed_qty,
+                                    net_qty,
+                                    fee_usdt,
+                                    error_msg: None,
+                                    ts_ms: chrono::Utc::now().timestamp_millis(),
+                                };
+                                if let Ok(bytes) = encode_bin(&fill) {
+                                    xadd_bin(&mut redis_conn, STREAM_EXEC_FILLS, STREAM_EXEC_MAXLEN, &bytes).await;
+                                }
+                                if let Ok(ev) = serde_json::to_string(&serde_json::json!({
+                                    "type": "ORDER_UPDATED",
+                                    "client_order_id": client_order_id,
+                                    "exchange_order_id": ex_oid,
+                                    "status": ex_status,
+                                    "executed_qty": executed_qty,
+                                    "avg_price": avg_px,
+                                    "fee_usdt": fee_usdt,
+                                    "updated_at": chrono::Utc::now().timestamp()
+                                })) {
+                                    xadd_json(&mut redis_conn, STREAM_DB_EVENTS, STREAM_DB_MAXLEN, &ev).await;
+                                }
+                            }
+                        }
+                    } else {
+                        let msg = serde_json::from_str::<Value>(&body_text)
+                            .ok()
+                            .and_then(|v| v.get("msg").and_then(|m| m.as_str()).map(|s| s.to_string()))
+                            .unwrap_or_else(|| format!("HTTP {}: {}", status_code, body_text));
+                        warn!(
+                            "⚠️ [transporter] Exchange rejected {} {} | cid={} | {}",
+                            side, pair, client_order_id, msg
+                        );
+                        crate::wire::emit_bot_log(
+                            &mut redis_conn,
+                            &bot_id,
+                            "ORDER",
+                            "ERROR",
+                            &symbol,
+                            format!("Exchange rejected {} {}: {}", side, order_type, msg),
+                        )
+                        .await;
+                        publish_sync_reject(
+                            &mut redis_conn,
+                            &cred_id,
+                            &exchange,
+                            &symbol,
+                            &client_order_id,
+                            &side,
+                            msg,
+                        )
+                        .await;
+                    }
+                }
+                Err(e) => {
+                    let msg = format!("Network error submitting order: {}", e);
+                    error!("❌ [transporter] {}", msg);
+                    publish_sync_reject(
+                        &mut redis_conn,
+                        &cred_id,
+                        &exchange,
+                        &symbol,
+                        &client_order_id,
+                        &side,
+                        msg,
+                    )
+                    .await;
+                }
+            }
+        }
+        TransporterCommand::CancelOrder {
+            cred_id,
+            symbol,
+            client_order_id,
+            ..
+        } => {
+            if let Ok(cred) = resolve_cred(&cred_id, &cred_cache, &mut redis_conn).await {
+                let pair = format!("{}USDT", symbol.to_uppercase().trim_end_matches("USDT"));
+                let ts = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis();
+                let qs = format!(
+                    "symbol={}&origClientOrderId={}&recvWindow=5000&timestamp={}",
+                    pair, client_order_id, ts
+                );
+                let sig = hmac_sha256_hex(&cred.api_secret, &qs);
+                let url = format!("{}/api/v3/order?{}&signature={}", binance_rest_base(), qs, sig);
+                let http = egress.client_for(&cred_id);
+                let _ = http
+                    .delete(&url)
+                    .header("X-MBX-APIKEY", &cred.api_key)
+                    .send()
+                    .await;
+            }
+        }
+    }
+}
 
 pub async fn run() {
     let redis_url = env::var("REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379/0".to_string());
-    info!("⚡ [ZADBOLT transporter] Ready on {}", redis_url);
+    let egress = Arc::new(EgressPool::from_env());
+    let cred_cache: Arc<DashMap<String, DecryptedCred>> = Arc::new(DashMap::new());
+    info!(
+        "⚡ [ZADBOLT transporter] Exchange HTTP Gateway ready | Redis={} | egress_ips={}",
+        redis_url,
+        egress.clients.len()
+    );
 
     let client = redis::Client::open(redis_url.as_str()).expect("Invalid REDIS_URL");
-    let mut conn = client
+    let cmd_conn = client
         .get_connection_manager()
         .await
         .expect("Failed to connect Redis");
 
-    loop {
-        let item: Option<(String, String)> = redis::cmd("BRPOP")
-            .arg("zb:queue:transporter")
-            .arg(5)
-            .query_async(&mut conn)
-            .await
-            .unwrap_or(None);
-
-        if let Some((_, payload)) = item {
-            info!("🚚 [transporter] Received transfer command: {}", payload);
-        } else {
-            tokio::time::sleep(Duration::from_millis(250)).await;
+    // Sync Binance server clock offset on boot + every 15m to prevent -1021 timestamp errors
+    sync_binance_time_offset().await;
+    tokio::spawn(async move {
+        let mut iv = tokio::time::interval(Duration::from_secs(900));
+        iv.tick().await;
+        loop {
+            iv.tick().await;
+            sync_binance_time_offset().await;
         }
+    });
+
+    // Background queue drainer (`zb:queue:transporter`) using its own dedicated Redis connection
+    {
+        let q_client = client.clone();
+        let nonblock_q = cmd_conn.clone();
+        let egress_q = egress.clone();
+        let cache_q = cred_cache.clone();
+        tokio::spawn(async move {
+            let Ok(mut q_conn) = q_client.get_connection_manager().await else {
+                return;
+            };
+            loop {
+                let item: Option<(String, Vec<u8>)> = redis::cmd("BRPOP")
+                    .arg(KEY_QUEUE_TRANSPORTER)
+                    .arg(5)
+                    .query_async(&mut q_conn)
+                    .await
+                    .unwrap_or(None);
+                if let Some((_, bytes)) = item {
+                    if let Ok(cmd) = decode_bin::<TransporterCommand>(&bytes) {
+                        let c_conn = nonblock_q.clone();
+                        let eg = egress_q.clone();
+                        let cc = cache_q.clone();
+                        tokio::spawn(async move {
+                            execute_command(cmd, eg, cc, c_conn).await;
+                        });
+                    }
+                }
+            }
+        });
+    }
+
+    // Durable Redis Stream consumer (`zb:xstream:transporter:cmd`) — zero dropped orders across restarts.
+    // IMPORTANT: Uses its own dedicated Redis connection so `XREADGROUP BLOCK` NEVER stalls `cmd_conn`.
+    {
+        let s_client = client.clone();
+        let nonblock_conn = cmd_conn.clone();
+        let egress_s = egress.clone();
+        let cache_s = cred_cache.clone();
+        tokio::spawn(async move {
+            const GRP: &str = "transporters";
+            const CONSUMER: &str = "transporter_1";
+            let mut stream_conn = match s_client.get_connection_manager().await {
+                Ok(c) => c,
+                Err(e) => {
+                    error!("❌ [transporter] Dedicated cmd-stream Redis connect failed: {}", e);
+                    return;
+                }
+            };
+            xgroup_ensure(&mut stream_conn, STREAM_TRANSPORTER_CMD, GRP).await;
+            let mut draining_pending = true;
+            info!(
+                "⚡ [transporter] Consuming durable Redis Stream {} (group={})",
+                STREAM_TRANSPORTER_CMD, GRP
+            );
+            loop {
+                let start_id = if draining_pending { "0" } else { ">" };
+                let block_ms = if draining_pending { 0 } else { 2000 };
+                match xread_group_bytes(
+                    &mut stream_conn,
+                    STREAM_TRANSPORTER_CMD,
+                    GRP,
+                    CONSUMER,
+                    "data",
+                    start_id,
+                    20,
+                    block_ms,
+                )
+                .await
+                {
+                    Ok(entries) if !entries.is_empty() => {
+                        for (entry_id, bytes) in entries {
+                            if let Ok(cmd) = decode_bin::<TransporterCommand>(&bytes) {
+                                let c_conn = nonblock_conn.clone();
+                                let mut ack_conn = nonblock_conn.clone();
+                                let eg = egress_s.clone();
+                                let cc = cache_s.clone();
+                                tokio::spawn(async move {
+                                    execute_command(cmd, eg, cc, c_conn).await;
+                                    xack_ids(&mut ack_conn, STREAM_TRANSPORTER_CMD, GRP, &[entry_id]).await;
+                                });
+                            } else {
+                                let mut ack_conn = nonblock_conn.clone();
+                                xack_ids(&mut ack_conn, STREAM_TRANSPORTER_CMD, GRP, &[entry_id]).await;
+                            }
+                        }
+                    }
+                    Ok(_) => {
+                        if draining_pending {
+                            draining_pending = false;
+                        }
+                    }
+                    Err(e) => {
+                        warn!("⚠️ [transporter] XREADGROUP error: {}", e);
+                        xgroup_ensure(&mut stream_conn, STREAM_TRANSPORTER_CMD, GRP).await;
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                    }
+                }
+            }
+        });
+    }
+
+    // Lightweight PubSub listener for credential cache invalidation (`zb:pub:bots:exec_updated`)
+    loop {
+        let mut pubsub = match client.get_async_pubsub().await {
+            Ok(p) => p,
+            Err(e) => {
+                error!("❌ [transporter] PubSub connect failed: {}. Retrying...", e);
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                continue;
+            }
+        };
+        let _ = pubsub.subscribe(CH_BOTS_EXEC_UPDATED).await;
+
+        let mut stream = pubsub.on_message();
+        while let Some(msg) = stream.next().await {
+            if msg.get_channel_name() == CH_BOTS_EXEC_UPDATED {
+                cred_cache.clear();
+            }
+        }
+        warn!("⚠️ [transporter] PubSub disconnected. Reconnecting...");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rounds_step_and_tick_size_down_cleanly() {
+        assert_eq!(format_step_str(525.486075, 0.1), "525.4");
+        assert_eq!(format_step_str(0.095159, 0.0001), "0.0951");
+        assert_eq!(format_step_str(12.999, 1.0), "12");
     }
 }

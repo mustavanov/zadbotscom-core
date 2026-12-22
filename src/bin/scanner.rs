@@ -8,5 +8,5 @@ async fn main() {
     let _ = tracing::subscriber::set_global_default(subscriber);
     dotenv().ok();
 
-    core_engine::services::workflow_runner::run().await;
+    core_engine::services::scanner::run().await;
 }
