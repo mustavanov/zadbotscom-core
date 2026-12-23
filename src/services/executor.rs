@@ -337,8 +337,8 @@ pub fn evaluate_exit_decision(
             if !trade.trailing_activated && gain_pct >= *activation_step_pct {
                 trade.trailing_activated = true;
                 if *use_initial_stop {
-                    // Lock initial breakeven/buffer floor on activation
-                    let init_floor = trade.entry_price * (1.0 + (*activation_step_pct * 0.1) / 100.0);
+                    // Lock exact activation_step_pct floor on activation (no hardcoded multiplier)
+                    let init_floor = trade.entry_price * (1.0 + *activation_step_pct / 100.0);
                     if trade.trailing_floor_price.map_or(true, |f| init_floor > f) {
                         trade.trailing_floor_price = Some(init_floor);
                     }
