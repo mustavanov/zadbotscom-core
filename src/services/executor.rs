@@ -2,10 +2,10 @@ use crate::wire::{
     decode_bin, encode_bin, key_account_balance, key_bot_wallet, key_close_lock, key_live_trades,
     key_live_trades_by_sym, xack_ids, xadd_bin, xadd_json, xgroup_ensure, xread_group_bytes,
     BotSignalIntent, FillEvent, KlineBar, KlineClosedEvent, LiveTrade, PriceTick, SignalTarget,
-    TimeframeFrame, TimeframeId, TransporterCommand, CH_BOTS_EXEC_UPDATED, CH_EXECUTION_INTENTS,
-    CH_FORCE_CLOSE, CH_INDEX_UPDATES, CH_KLINES_CLOSED, CH_PRICE_UPDATES, KEY_BOTS_EXEC,
-    STREAM_DB_EVENTS, STREAM_DB_MAXLEN, STREAM_EXEC_FILLS, STREAM_EXEC_MAXLEN,
-    STREAM_TRANSPORTER_CMD, WIRE_VERSION,
+    SymbolFilter, TimeframeFrame, TimeframeId, TransporterCommand, CH_BOTS_EXEC_UPDATED,
+    CH_EXECUTION_INTENTS, CH_FORCE_CLOSE, CH_INDEX_UPDATES, CH_KLINES_CLOSED, CH_PRICE_UPDATES,
+    KEY_BOTS_EXEC, KEY_EXCHANGE_FILTERS_BINANCE, STREAM_DB_EVENTS, STREAM_DB_MAXLEN,
+    STREAM_EXEC_FILLS, STREAM_EXEC_MAXLEN, STREAM_TRANSPORTER_CMD, WIRE_VERSION,
 };
 use crate::workflow::exec_ir::{
     CandleTriggerLevel, CompiledBotExec, CompiledExitPlan, CompiledOrderSpec, CompiledTakeProfit,
@@ -23,6 +23,38 @@ use std::time::Duration;
 use tracing::{error, info, warn};
 
 const KEY_CID_MAP: &str = "zb:cid:map";
+/// Auto-cancel TTL (seconds) for slippage-capped GTC LIMIT orders used on Market BUY entries.
+const PROTECTED_MARKET_TTL_SECS: u64 = 15;
+
+/// Computes the slippage-capped GTC LIMIT ceiling price for Market BUY entries:
+/// `max(anchor + 1 tick, anchor * (1 + max_slippage_pct / 100))`.
+/// Prevents walking thin order books or chasing flash wicks while working on every CEX (GTC).
+async fn compute_protected_market_buy_price(
+    symbol: &str,
+    anchor_price: f64,
+    max_slippage_pct: f64,
+    redis_conn: &mut redis::aio::ConnectionManager,
+) -> f64 {
+    let pair = format!("{}USDT", symbol.to_uppercase().trim_end_matches("USDT"));
+    let tick_size = redis_conn
+        .hget::<_, _, Option<Vec<u8>>>(KEY_EXCHANGE_FILTERS_BINANCE, &pair)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|b| decode_bin::<SymbolFilter>(&b).ok())
+        .map(|f| f.tick_size)
+        .filter(|&t| t.is_finite() && t > 0.0)
+        .unwrap_or(0.0001);
+
+    let slip_pct = if max_slippage_pct.is_finite() && max_slippage_pct > 0.0 {
+        max_slippage_pct
+    } else {
+        0.0
+    };
+    let by_slip = anchor_price * (1.0 + slip_pct / 100.0);
+    let by_tick = anchor_price + tick_size;
+    by_slip.max(by_tick)
+}
 
 /// Atomic per-bot wallet reservation Lua script:
 /// Checks:
@@ -596,7 +628,24 @@ async fn handle_signal_intent(
                 let (order_type, side, limit_price, qty_opt, quote_qty_opt) = match &entry.order {
                     CompiledOrderSpec::Market { side_override } => {
                         let s = side_override.clone().unwrap_or_else(|| "BUY".to_string());
-                        ("MARKET".to_string(), s, None, None, Some(size_usdt))
+                        if s.eq_ignore_ascii_case("BUY") {
+                            let anchor = if intent.signal_price > 0.0 {
+                                intent.signal_price
+                            } else {
+                                snap.price
+                            };
+                            let cap_px = compute_protected_market_buy_price(
+                                &intent.symbol,
+                                anchor,
+                                entry.max_slippage_pct,
+                                redis_conn,
+                            )
+                            .await;
+                            let q = if cap_px > 0.0 { size_usdt / cap_px } else { 0.0 };
+                            ("LIMIT".to_string(), s, Some(cap_px), Some(q), None)
+                        } else {
+                            ("MARKET".to_string(), s, None, None, Some(size_usdt))
+                        }
                     }
                     CompiledOrderSpec::Limit {
                         side_override,
@@ -734,7 +783,36 @@ async fn handle_signal_intent(
     let (order_type, side, limit_price, qty_opt, quote_qty_opt) = match &entry.order {
         CompiledOrderSpec::Market { side_override } => {
             let s = side_override.clone().unwrap_or_else(|| intent.side.clone());
-            ("MARKET".to_string(), s, None, None, Some(size_usdt))
+            if s.eq_ignore_ascii_case("BUY") {
+                let anchor = if intent.signal_price > 0.0 {
+                    intent.signal_price
+                } else {
+                    snap.price
+                };
+                let cap_px = compute_protected_market_buy_price(
+                    &intent.symbol,
+                    anchor,
+                    entry.max_slippage_pct,
+                    redis_conn,
+                )
+                .await;
+                let q = if cap_px > 0.0 { size_usdt / cap_px } else { 0.0 };
+                crate::wire::emit_bot_log(
+                    redis_conn,
+                    &bot.bot_id,
+                    "ORDER",
+                    "INFO",
+                    &intent.symbol,
+                    format!(
+                        "Protected Market BUY — GTC cap @ {:.6} (signal {:.6}, max slippage {:.2}%, TTL {}s)",
+                        cap_px, anchor, entry.max_slippage_pct, PROTECTED_MARKET_TTL_SECS
+                    ),
+                )
+                .await;
+                ("LIMIT".to_string(), s, Some(cap_px), Some(q), None)
+            } else {
+                ("MARKET".to_string(), s, None, None, Some(size_usdt))
+            }
         }
         CompiledOrderSpec::Limit {
             side_override,
@@ -1045,6 +1123,29 @@ async fn handle_fill_event(
                 .await;
             }
             "REJECTED" | "CANCELED" | "EXPIRED" => {
+                // Partial-fill safety: if part of a GTC LIMIT order already filled (trade is OPEN),
+                // do NOT delete the live position or mark it FAILED — only close out the order mapping.
+                if trade.status == "OPEN" && trade.net_qty > 0.0 {
+                    let _: redis::RedisResult<()> = redis_conn.hdel(KEY_CID_MAP, &fill.client_order_id).await;
+                    info!(
+                        "ℹ️ [executor] Entry order {} remainder {} — keeping partial OPEN position | bot={} {} qty={:.6}",
+                        fill.client_order_id, fill.status, bot_id, trade.symbol, trade.net_qty
+                    );
+                    crate::wire::emit_bot_log(
+                        redis_conn,
+                        bot_id,
+                        "ORDER",
+                        "INFO",
+                        &trade.symbol,
+                        format!(
+                            "Unfilled remainder {} after TTL — keeping {:.6} OPEN position",
+                            fill.status, trade.net_qty
+                        ),
+                    )
+                    .await;
+                    return;
+                }
+
                 let _: redis::RedisResult<()> = redis_conn.hdel(key_live_trades(bot_id), trade_id).await;
                 let _: redis::RedisResult<()> = redis_conn.hdel(KEY_CID_MAP, &fill.client_order_id).await;
                 let _: redis::RedisResult<()> = redis::cmd("HINCRBYFLOAT")
@@ -1059,7 +1160,13 @@ async fn handle_fill_event(
                     .arg(-1)
                     .query_async(redis_conn)
                     .await;
-                let fail_reason = fill.error_msg.unwrap_or_else(|| fill.status.clone());
+                let ttl_cancel_key = format!("zb:lock:cancel:{}", fill.client_order_id);
+                let was_ttl_cancel: bool = redis_conn.exists(&ttl_cancel_key).await.unwrap_or(false);
+                let fail_reason = if was_ttl_cancel && fill.status == "CANCELED" {
+                    "SLIPPAGE_TTL_EXPIRED".to_string()
+                } else {
+                    fill.error_msg.unwrap_or_else(|| fill.status.clone())
+                };
                 push_db_event(
                     redis_conn,
                     serde_json::json!({
@@ -1074,9 +1181,16 @@ async fn handle_fill_event(
                     redis_conn,
                     bot_id,
                     "ORDER",
-                    "ERROR",
+                    if was_ttl_cancel { "WARN" } else { "ERROR" },
                     &trade.symbol,
-                    format!("Entry order {} — {}", fill.status, fail_reason),
+                    if was_ttl_cancel {
+                        format!(
+                            "Entry canceled after {}s TTL — price stayed above max slippage cap",
+                            PROTECTED_MARKET_TTL_SECS
+                        )
+                    } else {
+                        format!("Entry order {} — {}", fill.status, fail_reason)
+                    },
                 )
                 .await;
             }
@@ -1524,7 +1638,8 @@ async fn check_open_trades_for_symbol(
     }
 }
 
-/// Auto-cancel `PENDING` Limit Orders whose age exceeds `CompiledOrderSpec::Limit { ttl_secs }`.
+/// Auto-cancel `PENDING` Limit Orders (including slippage-capped Market BUY GTC orders)
+/// whose age exceeds `ttl_secs`.
 async fn sweep_expired_limit_orders(
     bots: &DashMap<String, CompiledBotExec>,
     redis_conn: &mut redis::aio::ConnectionManager,
@@ -1536,7 +1651,9 @@ async fn sweep_expired_limit_orders(
             CompiledOrderSpec::Limit { ttl_secs, .. } => {
                 Some((entry.key().clone(), (*ttl_secs).max(5)))
             }
-            _ => None,
+            CompiledOrderSpec::Market { .. } => {
+                Some((entry.key().clone(), PROTECTED_MARKET_TTL_SECS))
+            }
         })
         .collect();
 
@@ -2037,7 +2154,7 @@ pub async fn run() {
         }
 
         let mut stream = pubsub.on_message();
-        let mut limit_sweep_iv = tokio::time::interval(Duration::from_secs(10));
+        let mut limit_sweep_iv = tokio::time::interval(Duration::from_secs(5));
         limit_sweep_iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
