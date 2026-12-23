@@ -333,10 +333,26 @@ async fn run_binance_user_stream(
                             let base_sym = normalize_symbol(raw_sym);
                             let last_qty = ev.get("l").and_then(|v| v.as_str()).and_then(|x| x.parse::<f64>().ok()).unwrap_or(0.0);
                             let last_px = ev.get("L").and_then(|v| v.as_str()).and_then(|x| x.parse::<f64>().ok()).unwrap_or(0.0);
+                            let cum_qty = ev
+                                .get("z")
+                                .and_then(|v| v.as_str())
+                                .and_then(|x| x.parse::<f64>().ok())
+                                .unwrap_or(last_qty)
+                                .max(last_qty);
+                            let cum_quote = ev
+                                .get("Z")
+                                .and_then(|v| v.as_str())
+                                .and_then(|x| x.parse::<f64>().ok())
+                                .unwrap_or(0.0);
+                            let avg_px = if cum_qty > 0.0 && cum_quote > 0.0 {
+                                cum_quote / cum_qty
+                            } else {
+                                last_px
+                            };
                             let comm_qty = ev.get("n").and_then(|v| v.as_str()).and_then(|x| x.parse::<f64>().ok()).unwrap_or(0.0);
                             let comm_asset = ev.get("N").and_then(|v| v.as_str()).unwrap_or("").to_uppercase();
 
-                            let fee_usdt = if comm_asset == "USDT" || comm_asset == "USDC" {
+                            let fee_usdt_slice = if comm_asset == "USDT" || comm_asset == "USDC" {
                                 comm_qty
                             } else if last_px > 0.0 && comm_asset == base_sym {
                                 comm_qty * last_px
@@ -359,10 +375,18 @@ async fn run_binance_user_stream(
                             } else {
                                 0.0
                             };
-                            let net_qty = if side == "BUY" && comm_asset == base_sym {
-                                (last_qty - comm_qty).max(0.0)
+                            // Scale slice commission proportionally to cumulative executed qty so FillEvent
+                            // is strictly cumulative & idempotent with transporter REST fills.
+                            let cum_scale = if last_qty > 0.0 && cum_qty > last_qty {
+                                cum_qty / last_qty
                             } else {
-                                last_qty
+                                1.0
+                            };
+                            let cum_fee_usdt = fee_usdt_slice * cum_scale;
+                            let cum_net_qty = if side == "BUY" && comm_asset == base_sym {
+                                (cum_qty - comm_qty * cum_scale).max(0.0)
+                            } else {
+                                cum_qty
                             };
 
                             let fill = FillEvent {
@@ -374,10 +398,10 @@ async fn run_binance_user_stream(
                                 exchange_order_id: oid.clone(),
                                 side: side.clone(),
                                 status: status.clone(),
-                                executed_price: last_px,
-                                gross_qty: last_qty,
-                                net_qty,
-                                fee_usdt,
+                                executed_price: avg_px,
+                                gross_qty: cum_qty,
+                                net_qty: cum_net_qty,
+                                fee_usdt: cum_fee_usdt,
                                 error_msg: None,
                                 ts_ms: chrono::Utc::now().timestamp_millis(),
                             };
@@ -389,9 +413,9 @@ async fn run_binance_user_stream(
                                 "client_order_id": cid,
                                 "exchange_order_id": oid,
                                 "status": status,
-                                "executed_qty": last_qty,
-                                "avg_price": last_px,
-                                "fee_usdt": fee_usdt,
+                                "executed_qty": cum_qty,
+                                "avg_price": avg_px,
+                                "fee_usdt": cum_fee_usdt,
                                 "updated_at": chrono::Utc::now().timestamp()
                             })) {
                                 xadd_json(&mut redis_conn, STREAM_DB_EVENTS, STREAM_DB_MAXLEN, &db_ev).await;

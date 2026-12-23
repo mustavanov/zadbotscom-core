@@ -970,17 +970,102 @@ async fn handle_fill_event(
     let sym_field = format!("open:{}", trade.symbol.to_uppercase());
 
     if leg == "ENTRY" {
+        let signal_ts_ms: i64 = parts.get(3).and_then(|s| s.parse().ok()).unwrap_or(0);
+        let fill_ts_ms = if fill.ts_ms > 0 {
+            fill.ts_ms
+        } else {
+            chrono::Utc::now().timestamp_millis()
+        };
+        let calc_latency_ms = |entry_order_type: &str| -> Option<i64> {
+            if signal_ts_ms > 0 && fill_ts_ms >= signal_ts_ms {
+                let diff = fill_ts_ms - signal_ts_ms;
+                if entry_order_type.eq_ignore_ascii_case("MARKET") || diff <= 15_000 {
+                    Some(diff)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+
         match fill.status.as_str() {
-            "FILLED" | "PARTIALLY_FILLED" => {
+            "PARTIALLY_FILLED" => {
+                // Already finalized (e.g. transporter REST FILLED arrived before WS partial) -> ignore
+                if trade.status == "OPEN" {
+                    return;
+                }
+                // Idempotent cumulative check: ignore duplicate or out-of-order partial fills
+                if fill.net_qty <= trade.net_qty + 1e-12 {
+                    return;
+                }
+                let prev_net = trade.net_qty;
+                let slice_qty = (fill.net_qty - prev_net).max(0.0);
+                trade.status = "PARTIAL".to_string();
+                if fill.executed_price > 0.0 {
+                    trade.entry_price = fill.executed_price;
+                    trade.peak_price = fill.executed_price;
+                }
+                trade.gross_qty = if prev_net > 0.0 {
+                    trade.gross_qty.max(fill.gross_qty)
+                } else {
+                    fill.gross_qty
+                };
+                trade.net_qty = fill.net_qty;
+                trade.remaining_qty = fill.net_qty;
+                trade.fee_usdt = trade.fee_usdt.max(fill.fee_usdt);
+
+                if let Ok(nb) = encode_bin(&trade) {
+                    let _: redis::RedisResult<()> = redis_conn
+                        .hset(key_live_trades(bot_id), trade_id, nb)
+                        .await;
+                }
+
+                let est_target = if trade.entry_price > 0.0 {
+                    (trade.notional_usdt / trade.entry_price).max(trade.net_qty)
+                } else {
+                    trade.net_qty
+                };
+                let speed_suffix = calc_latency_ms(&trade.entry_order_type)
+                    .map(|ms| format!(" · {}ms", ms))
+                    .unwrap_or_default();
+                info!(
+                    "🧩 [executor] Partial fill | bot={} | {} +{:.6} ({:.6}/{:.6}) @ {:.6}{}",
+                    bot_id, trade.symbol, slice_qty, trade.net_qty, est_target, trade.entry_price, speed_suffix
+                );
+                crate::wire::emit_bot_log(
+                    redis_conn,
+                    bot_id,
+                    "FILL",
+                    "INFO",
+                    &trade.symbol,
+                    format!(
+                        "Partial fill — +{:.6} ({:.6} / {:.6}) @ {:.6}{}",
+                        slice_qty, trade.net_qty, est_target, trade.entry_price, speed_suffix
+                    ),
+                )
+                .await;
+            }
+            "FILLED" => {
+                // Deduplicate: ignore duplicate FILLED from account_watcher vs transporter
+                if trade.status == "OPEN" {
+                    let _: redis::RedisResult<()> = redis_conn.hdel(KEY_CID_MAP, &fill.client_order_id).await;
+                    return;
+                }
+                let had_partial = trade.status == "PARTIAL" && trade.net_qty > 0.0;
                 trade.status = "OPEN".to_string();
                 if fill.executed_price > 0.0 {
                     trade.entry_price = fill.executed_price;
                     trade.peak_price = fill.executed_price;
                 }
-                trade.gross_qty += fill.gross_qty;
-                trade.net_qty += fill.net_qty;
+                trade.gross_qty = if had_partial {
+                    trade.gross_qty.max(fill.gross_qty)
+                } else {
+                    fill.gross_qty
+                };
+                trade.net_qty = trade.net_qty.max(fill.net_qty);
                 trade.remaining_qty = trade.net_qty;
-                trade.fee_usdt += fill.fee_usdt;
+                trade.fee_usdt = trade.fee_usdt.max(fill.fee_usdt);
                 trade.opened_at = now_sec;
 
                 // Arm Exit Engine levels from confirmed fill price
@@ -1020,22 +1105,20 @@ async fn handle_fill_event(
                     }
                 }
 
-                if fill.status == "FILLED" {
-                    // Move reserved_usdt -> used_usdt on bot wallet
-                    let _: redis::RedisResult<()> = redis::cmd("HINCRBYFLOAT")
-                        .arg(key_bot_wallet(bot_id))
-                        .arg("reserved_usdt")
-                        .arg(-trade.notional_usdt)
-                        .query_async(redis_conn)
-                        .await;
-                    let _: redis::RedisResult<()> = redis::cmd("HINCRBYFLOAT")
-                        .arg(key_bot_wallet(bot_id))
-                        .arg("used_usdt")
-                        .arg(trade.notional_usdt)
-                        .query_async(redis_conn)
-                        .await;
-                    let _: redis::RedisResult<()> = redis_conn.hdel(KEY_CID_MAP, &fill.client_order_id).await;
-                }
+                // Move reserved_usdt -> used_usdt on bot wallet & delete cid mapping
+                let _: redis::RedisResult<()> = redis::cmd("HINCRBYFLOAT")
+                    .arg(key_bot_wallet(bot_id))
+                    .arg("reserved_usdt")
+                    .arg(-trade.notional_usdt)
+                    .query_async(redis_conn)
+                    .await;
+                let _: redis::RedisResult<()> = redis::cmd("HINCRBYFLOAT")
+                    .arg(key_bot_wallet(bot_id))
+                    .arg("used_usdt")
+                    .arg(trade.notional_usdt)
+                    .query_async(redis_conn)
+                    .await;
+                let _: redis::RedisResult<()> = redis_conn.hdel(KEY_CID_MAP, &fill.client_order_id).await;
 
                 if let Ok(nb) = encode_bin(&trade) {
                     let _: redis::RedisResult<()> = redis_conn
@@ -1052,23 +1135,7 @@ async fn handle_fill_event(
                     );
                 }
 
-                let signal_ts_ms: i64 = parts.get(3).and_then(|s| s.parse().ok()).unwrap_or(0);
-                let fill_ts_ms = if fill.ts_ms > 0 {
-                    fill.ts_ms
-                } else {
-                    chrono::Utc::now().timestamp_millis()
-                };
-                let entry_latency_ms: Option<i64> = if signal_ts_ms > 0 && fill_ts_ms >= signal_ts_ms {
-                    let diff = fill_ts_ms - signal_ts_ms;
-                    // For resting LIMIT orders that wait on the book, only record instant fills (<= 15s)
-                    if trade.entry_order_type.eq_ignore_ascii_case("MARKET") || diff <= 15_000 {
-                        Some(diff)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
+                let entry_latency_ms = calc_latency_ms(&trade.entry_order_type);
 
                 let mut open_meta = trade_exit_meta(&trade);
                 if let (Some(ms), Some(obj)) = (entry_latency_ms, open_meta.as_object_mut()) {
@@ -1123,23 +1190,112 @@ async fn handle_fill_event(
                 .await;
             }
             "REJECTED" | "CANCELED" | "EXPIRED" => {
-                // Partial-fill safety: if part of a GTC LIMIT order already filled (trade is OPEN),
-                // do NOT delete the live position or mark it FAILED — only close out the order mapping.
+                // Already OPEN -> just clean up cid mapping
                 if trade.status == "OPEN" && trade.net_qty > 0.0 {
                     let _: redis::RedisResult<()> = redis_conn.hdel(KEY_CID_MAP, &fill.client_order_id).await;
+                    return;
+                }
+                // Partial-fill promotion: if part of the GTC LIMIT order filled before TTL cancel,
+                // promote the partial fill into an OPEN position and arm Exit Engine once!
+                if trade.status == "PARTIAL" && trade.net_qty > 0.0 {
+                    let orig_reserved = trade.notional_usdt;
+                    let filled_notional = (trade.entry_price * trade.net_qty).min(orig_reserved);
+                    trade.status = "OPEN".to_string();
+                    trade.remaining_qty = trade.net_qty;
+                    trade.notional_usdt = filled_notional;
+                    trade.opened_at = now_sec;
+
+                    if let Some(bot) = bots.get(bot_id) {
+                        if let Some(exit) = &bot.execution.exit {
+                            let snap = market.get(&trade.symbol).map(|s| s.clone()).unwrap_or_default();
+                            if let Some(sl_ast) = &exit.stop_loss_ast {
+                                if let Some(sl_px) = snap.eval_math(sl_ast, trade.entry_price) {
+                                    if sl_px > 0.0 {
+                                        trade.stop_loss_price = Some(sl_px);
+                                    }
+                                }
+                            }
+                            if let Some(ts) = &exit.time_stop {
+                                trade.ttl_deadline = Some(now_sec + ts.ttl_secs);
+                            }
+                            if let CompiledTakeProfit::TargetSell {
+                                from_signal,
+                                fallback_targets,
+                            } = &exit.take_profit
+                            {
+                                if !*from_signal || trade.take_profits.is_empty() {
+                                    trade.take_profits = fallback_targets
+                                        .iter()
+                                        .filter_map(|t| {
+                                            snap.eval_math(&t.ast, trade.entry_price).map(|px| {
+                                                SignalTarget {
+                                                    level: t.level,
+                                                    price: px,
+                                                    alloc_pct: t.alloc_pct,
+                                                }
+                                            })
+                                        })
+                                        .collect();
+                                }
+                            }
+                        }
+                    }
+
+                    let _: redis::RedisResult<()> = redis::cmd("HINCRBYFLOAT")
+                        .arg(key_bot_wallet(bot_id))
+                        .arg("reserved_usdt")
+                        .arg(-orig_reserved)
+                        .query_async(redis_conn)
+                        .await;
+                    let _: redis::RedisResult<()> = redis::cmd("HINCRBYFLOAT")
+                        .arg(key_bot_wallet(bot_id))
+                        .arg("used_usdt")
+                        .arg(filled_notional)
+                        .query_async(redis_conn)
+                        .await;
+                    let _: redis::RedisResult<()> = redis_conn.hdel(KEY_CID_MAP, &fill.client_order_id).await;
+
+                    if let Ok(nb) = encode_bin(&trade) {
+                        let _: redis::RedisResult<()> = redis_conn
+                            .hset(key_live_trades(bot_id), trade_id, nb)
+                            .await;
+                        let _: redis::RedisResult<()> = redis_conn
+                            .sadd(
+                                key_live_trades_by_sym(&trade.symbol),
+                                format!("{}:{}", bot_id, trade_id),
+                            )
+                            .await;
+                        active_trade_symbols.insert(
+                            trade.symbol.to_uppercase().trim_end_matches("USDT").to_string(),
+                        );
+                    }
+
+                    push_db_event(
+                        redis_conn,
+                        serde_json::json!({
+                            "type": "TRADE_OPENED",
+                            "trade_id": trade.trade_id,
+                            "entry_price": trade.entry_price,
+                            "qty": trade.net_qty,
+                            "fee_usdt": trade.fee_usdt,
+                            "opened_at": trade.opened_at,
+                            "meta": trade_exit_meta(&trade)
+                        }),
+                    )
+                    .await;
                     info!(
-                        "ℹ️ [executor] Entry order {} remainder {} — keeping partial OPEN position | bot={} {} qty={:.6}",
-                        fill.client_order_id, fill.status, bot_id, trade.symbol, trade.net_qty
+                        "✅ [executor] Position OPEN (partial fill after {}) | bot={} | {} qty={:.6} @ {:.6}",
+                        fill.status, bot_id, trade.symbol, trade.net_qty, trade.entry_price
                     );
                     crate::wire::emit_bot_log(
                         redis_conn,
                         bot_id,
-                        "ORDER",
-                        "INFO",
+                        "FILL",
+                        "SUCCESS",
                         &trade.symbol,
                         format!(
-                            "Unfilled remainder {} after TTL — keeping {:.6} OPEN position",
-                            fill.status, trade.net_qty
+                            "Position OPEN (partial after TTL) — filled {:.6} @ {:.6}",
+                            trade.net_qty, trade.entry_price
                         ),
                     )
                     .await;
@@ -1199,7 +1355,10 @@ async fn handle_fill_event(
     } else if leg == "DCA_ADD" {
         let reserved_dca: f64 = parts.get(3).and_then(|s| s.parse().ok()).unwrap_or(0.0);
         match fill.status.as_str() {
-            "FILLED" | "PARTIALLY_FILLED" => {
+            "FILLED" => {
+                // Remove KEY_CID_MAP immediately so duplicate FILLED (WS + REST) never double-merges DCA
+                let _: redis::RedisResult<()> =
+                    redis_conn.hdel(KEY_CID_MAP, &fill.client_order_id).await;
                 apply_blended_dca_fill(
                     &mut trade,
                     fill.executed_price,
@@ -1668,7 +1827,7 @@ async fn sweep_expired_limit_orders(
             let Ok(trade) = decode_bin::<LiveTrade>(&tbytes) else {
                 continue;
             };
-            if trade.status != "PENDING" || trade.entry_order_type != "LIMIT" {
+            if (trade.status != "PENDING" && trade.status != "PARTIAL") || trade.entry_order_type != "LIMIT" {
                 continue;
             }
             if now_sec - trade.opened_at < ttl_secs as i64 {
