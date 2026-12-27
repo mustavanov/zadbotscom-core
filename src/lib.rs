@@ -1,6 +1,7 @@
 pub mod crypto;
 pub mod executor;
 pub mod services;
+pub mod vault;
 pub mod watcher;
 pub mod wire;
 pub mod workflow;

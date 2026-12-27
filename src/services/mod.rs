@@ -5,5 +5,7 @@ pub mod executor;
 pub mod filters_sync;
 pub mod scanner;
 pub mod transporter;
+pub mod usage_tracker;
+pub mod vault_relayer;
 pub mod watcher_binance;
 pub mod workflow_parser;

@@ -4,8 +4,10 @@ use crate::wire::{
     BotSignalIntent, FillEvent, KlineBar, KlineClosedEvent, LiveTrade, PriceTick, SignalTarget,
     SymbolFilter, TimeframeFrame, TimeframeId, TransporterCommand, CH_BOTS_EXEC_UPDATED,
     CH_EXECUTION_INTENTS, CH_FORCE_CLOSE, CH_INDEX_UPDATES, CH_KLINES_CLOSED, CH_PRICE_UPDATES,
-    KEY_BOTS_EXEC, KEY_EXCHANGE_FILTERS_BINANCE, STREAM_DB_EVENTS, STREAM_DB_MAXLEN,
-    STREAM_EXEC_FILLS, STREAM_EXEC_MAXLEN, STREAM_TRANSPORTER_CMD, WIRE_VERSION,
+    KEY_BOTS_EXEC, KEY_CREDITS, KEY_EXCHANGE_FILTERS_BINANCE, CH_BILLING_CONFIG_UPDATED,
+    load_billing_config, BillingConfig, STREAM_DB_EVENTS, STREAM_DB_MAXLEN, STREAM_EXEC_FILLS,
+    STREAM_EXEC_MAXLEN, STREAM_TRANSPORTER_CMD, STREAM_USAGE_EVENTS, STREAM_USAGE_MAXLEN,
+    WIRE_VERSION,
 };
 use crate::workflow::exec_ir::{
     CandleTriggerLevel, CompiledBotExec, CompiledExitPlan, CompiledOrderSpec, CompiledTakeProfit,
@@ -18,9 +20,25 @@ use futures_util::StreamExt;
 use redis::AsyncCommands;
 use std::collections::HashMap;
 use std::env;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, RwLock as StdRwLock};
 use std::time::Duration;
 use tracing::{error, info, warn};
+
+static LIVE_BILLING_CONFIG: OnceLock<StdRwLock<Option<BillingConfig>>> = OnceLock::new();
+
+fn live_billing_lock() -> &'static StdRwLock<Option<BillingConfig>> {
+    LIVE_BILLING_CONFIG.get_or_init(|| StdRwLock::new(None))
+}
+
+fn set_live_billing_config(cfg: Option<BillingConfig>) {
+    if let Ok(mut g) = live_billing_lock().write() {
+        *g = cfg;
+    }
+}
+
+fn get_live_billing_config() -> Option<BillingConfig> {
+    live_billing_lock().read().ok().and_then(|g| g.clone())
+}
 
 const KEY_CID_MAP: &str = "zb:cid:map";
 /// Auto-cancel TTL (seconds) for slippage-capped GTC LIMIT orders used on Market BUY entries.
@@ -547,6 +565,44 @@ async fn handle_signal_intent(
         });
 
     let entry = &bot.execution.entry;
+    // Fail-closed: if Admin has not published zb:billing:config, block NEW entries (exits are NEVER blocked)
+    let Some(bill_cfg) = get_live_billing_config() else {
+        warn!(
+            "⛔ [executor] Bot {} skipped {} — zb:billing:config not configured in Admin",
+            bot.bot_id, intent.symbol
+        );
+        return;
+    };
+    // Hard Usage Credits gate before opening a NEW position (open positions / exits are NEVER gated).
+    let est_mult = if intent.size_multiplier.is_finite() && intent.size_multiplier > 0.0 {
+        intent.size_multiplier
+    } else {
+        1.0
+    };
+    let est_notional = (bot.base_trade_size_usdt * est_mult).min(bot.max_capital_cap_usdt);
+    let entry_cost = bill_cfg.estimate_exec_cost_micro_usd(est_notional);
+    if bill_cfg.enforce_credits {
+        let bal_micro: i64 = redis_conn
+            .hget(KEY_CREDITS, &bot.user_id)
+            .await
+            .unwrap_or(0);
+        if bal_micro < entry_cost.max(1) {
+            warn!(
+                "💳 [executor] Bot {} skipped {} — insufficient Usage Credits ({} micro-USD < {})",
+                bot.bot_id, intent.symbol, bal_micro, entry_cost.max(1)
+            );
+            crate::wire::emit_bot_log(
+                redis_conn,
+                &bot.bot_id,
+                "EXEC",
+                "WARN",
+                &intent.symbol,
+                "Skipped entry — insufficient Usage Credits (top up in /billing)".to_string(),
+            )
+            .await;
+            return;
+        }
+    }
     if snap.spread_pct() > entry.max_slippage_pct {
         warn!(
             "⚠️ [executor] Bot {} skipped {} — spread {:.3}% > max_slippage {:.3}%",
@@ -1155,6 +1211,18 @@ async fn handle_fill_event(
                     }),
                 )
                 .await;
+                // Emit raw usage event to dedicated `usage_tracker` service (% of trade notional; exits are ALWAYS free)
+                let usage_ev = serde_json::json!({
+                    "kind": "TRADE_ENTRY_FILLED",
+                    "idempotency_key": format!("trd:{}", trade.trade_id),
+                    "user_id": &trade.user_id,
+                    "bot_id": &trade.bot_id,
+                    "trade_id": &trade.trade_id,
+                    "symbol": &trade.symbol,
+                    "notional_usdt": trade.notional_usdt,
+                    "ts": trade.opened_at
+                });
+                xadd_json(redis_conn, STREAM_USAGE_EVENTS, STREAM_USAGE_MAXLEN, &usage_ev.to_string()).await;
                 let tp_summary = if trade.take_profits.is_empty() {
                     "none".to_string()
                 } else {
@@ -2211,6 +2279,17 @@ pub async fn run() {
     let active_trade_symbols: Arc<DashSet<String>> = Arc::new(DashSet::new());
     load_all_bot_execs(&mut cmd_conn, &bots).await;
     hydrate_active_trade_symbols(&mut cmd_conn, &bots, &active_trade_symbols).await;
+    if let Some(init_bill) = load_billing_config(&mut cmd_conn).await {
+        info!(
+            "💳 [executor] Loaded live billing config | tiers={} | enforce={}",
+            init_bill.exec_fee_tiers.len(),
+            init_bill.enforce_credits
+        );
+        set_live_billing_config(Some(init_bill));
+    } else {
+        set_live_billing_config(None);
+        warn!("⛔ [executor] zb:billing:config not set in Admin — fail-closed for new entries until published!");
+    }
 
     info!(
         "⚡ [ZADBOLT executor] Pure-Redis Strategy Brain ready | bots={} | active_trade_symbols={}",
@@ -2303,6 +2382,7 @@ pub async fn run() {
 
         for ch in [
             CH_BOTS_EXEC_UPDATED,
+            CH_BILLING_CONFIG_UPDATED,
             CH_EXECUTION_INTENTS,
             CH_FORCE_CLOSE,
             CH_PRICE_UPDATES,
@@ -2334,6 +2414,20 @@ pub async fn run() {
                 load_all_bot_execs(&mut cmd_conn, &bots).await;
                 hydrate_active_trade_symbols(&mut cmd_conn, &bots, &active_trade_symbols).await;
                 rearm_open_trades_for_bots(&bots, &market, &mut cmd_conn).await;
+                continue;
+            }
+            if ch == CH_BILLING_CONFIG_UPDATED {
+                if let Some(cfg) = load_billing_config(&mut cmd_conn).await {
+                    info!(
+                        "🔄 [executor] Hot-reloaded billing config | tiers={} | enforce={}",
+                        cfg.exec_fee_tiers.len(),
+                        cfg.enforce_credits
+                    );
+                    set_live_billing_config(Some(cfg));
+                } else {
+                    set_live_billing_config(None);
+                    warn!("⛔ [executor] zb:billing:config cleared — fail-closed for new entries!");
+                }
                 continue;
             }
             if ch == CH_EXECUTION_INTENTS {

@@ -4,8 +4,14 @@ use crate::wire::{
     SignalTarget, TimeframeFrame, TimeframeId, WatcherRoute, xadd_json, CH_BOTS_EXEC_UPDATED,
     CH_EXECUTION_INTENTS, CH_FAST_DEPTH, CH_FUNNEL_SETUP, CH_INDEX_UPDATES, CH_KLINES_CLOSED,
     CH_PRICE_UPDATES, CH_SIGNALS, CH_WORKFLOWS_COMPILED, KEY_BOTS_ROUTES, KEY_WORKFLOWS_COMPILED,
-    STREAM_DB_EVENTS, STREAM_DB_MAXLEN, WIRE_VERSION,
+    STREAM_DB_EVENTS, STREAM_DB_MAXLEN, STREAM_USAGE_EVENTS, STREAM_USAGE_MAXLEN, WIRE_VERSION,
+    KEY_CREDITS, CH_BILLING_CONFIG_UPDATED, load_billing_config,
 };
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+
+static LIVE_BILLING_READY: AtomicBool = AtomicBool::new(false);
+static LIVE_SIGNAL_COST_MICRO_USD: AtomicI64 = AtomicI64::new(0);
+static LIVE_ENFORCE_CREDITS: AtomicBool = AtomicBool::new(true);
 use crate::workflow::ir::{
     Combinator, CompareOp, CompiledGridMode, CompiledNodeKind, CompiledOperand, CompiledRule,
     CompiledTrigger, CompiledWatcher, GridSpacingMode, MarketField, SymbolScope, ValueRef,
@@ -1019,7 +1025,28 @@ async fn publish_signals(
     signals: Vec<SignalEvent>,
     routes: &HashMap<String, Vec<WatcherRoute>>,
 ) {
+    // Fail-closed: if Admin has not published `zb:billing:config`, block new signals
+    if !LIVE_BILLING_READY.load(Ordering::Relaxed) {
+        if !signals.is_empty() {
+            warn!("⛔ [scanner] Blocked {} signal(s) — zb:billing:config not configured in Admin", signals.len());
+        }
+        return;
+    }
+    let sig_cost = LIVE_SIGNAL_COST_MICRO_USD.load(Ordering::Relaxed);
+    let enforce = LIVE_ENFORCE_CREDITS.load(Ordering::Relaxed);
+
     for sig in signals {
+        // Hard credit gate BEFORE any Redis PUBLISH (CH_SIGNALS, CH_FUNNEL_SETUP, CH_EXECUTION_INTENTS)
+        if enforce && !sig.owner_id.is_empty() {
+            let bal_micro: i64 = redis_conn
+                .hget(KEY_CREDITS, &sig.owner_id)
+                .await
+                .unwrap_or(0);
+            if bal_micro < sig_cost.max(1) {
+                continue;
+            }
+        }
+
         match encode_bin(&sig) {
             Ok(bytes) => {
                 if let Err(e) = redis_conn.publish::<_, _, ()>(CH_SIGNALS, bytes).await {
@@ -1154,6 +1181,22 @@ async fn publish_signals(
         })) {
             xadd_json(redis_conn, STREAM_DB_EVENTS, STREAM_DB_MAXLEN, &db_payload).await;
         }
+
+        // Push raw usage event to dedicated `usage_tracker` service (single billing brain)
+        if !sig.owner_id.is_empty() {
+            if let Ok(usage_payload) = serde_json::to_string(&serde_json::json!({
+                "kind": "WATCHER_SIGNAL",
+                "idempotency_key": format!("sig:{}", sig.signal_id),
+                "user_id": &sig.owner_id,
+                "workflow_id": &sig.workflow_id,
+                "symbol": &sig.symbol,
+                "side": &sig.side,
+                "signal_id": &sig.signal_id,
+                "ts": sig.emitted_at
+            })) {
+                xadd_json(redis_conn, STREAM_USAGE_EVENTS, STREAM_USAGE_MAXLEN, &usage_payload).await;
+            }
+        }
     }
 }
 
@@ -1180,6 +1223,18 @@ pub async fn run() {
     let mut registry = WorkflowRegistry::default();
     load_all_compiled(&mut redis_conn, &mut registry).await;
     let mut bot_routes = load_bot_routes(&mut redis_conn).await;
+    if let Some(init_bill) = load_billing_config(&mut redis_conn).await {
+        LIVE_SIGNAL_COST_MICRO_USD.store(init_bill.signal_cost_micro_usd.max(0), Ordering::Relaxed);
+        LIVE_ENFORCE_CREDITS.store(init_bill.enforce_credits, Ordering::Relaxed);
+        LIVE_BILLING_READY.store(true, Ordering::Relaxed);
+        info!(
+            "💳 [scanner] Loaded live billing config | signal={}u$ | enforce={}",
+            init_bill.signal_cost_micro_usd, init_bill.enforce_credits
+        );
+    } else {
+        LIVE_BILLING_READY.store(false, Ordering::Relaxed);
+        warn!("⛔ [scanner] zb:billing:config not set in Admin — fail-closed until published!");
+    }
 
     let market_state: DashMap<String, SymbolState> = DashMap::new();
     let cooldowns: DashMap<(String, String, String), i64> = DashMap::new();
@@ -1196,6 +1251,7 @@ pub async fn run() {
     let channels = [
         CH_WORKFLOWS_COMPILED,
         CH_BOTS_EXEC_UPDATED,
+        CH_BILLING_CONFIG_UPDATED,
         CH_PRICE_UPDATES,
         CH_FAST_DEPTH,
         CH_KLINES_CLOSED,
@@ -1216,6 +1272,22 @@ pub async fn run() {
 
         if ch == CH_BOTS_EXEC_UPDATED {
             bot_routes = load_bot_routes(&mut redis_conn).await;
+            continue;
+        }
+
+        if ch == CH_BILLING_CONFIG_UPDATED {
+            if let Some(cfg) = load_billing_config(&mut redis_conn).await {
+                LIVE_SIGNAL_COST_MICRO_USD.store(cfg.signal_cost_micro_usd.max(0), Ordering::Relaxed);
+                LIVE_ENFORCE_CREDITS.store(cfg.enforce_credits, Ordering::Relaxed);
+                LIVE_BILLING_READY.store(true, Ordering::Relaxed);
+                info!(
+                    "🔄 [scanner] Hot-reloaded billing config | signal={}u$ | enforce={}",
+                    cfg.signal_cost_micro_usd, cfg.enforce_credits
+                );
+            } else {
+                LIVE_BILLING_READY.store(false, Ordering::Relaxed);
+                warn!("⛔ [scanner] zb:billing:config cleared — fail-closed!");
+            }
             continue;
         }
 

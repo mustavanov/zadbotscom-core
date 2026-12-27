@@ -1,10 +1,11 @@
 use crate::services::scanner::{evaluate_watcher, normalize_symbol, SymbolState};
 use crate::wire::{
-    decode_bin, encode_bin, key_funnel_active, ArmedSetup, BotSignalIntent, EntryBotBinding,
-    FastDepthTick, KlineClosedEvent, PriceTick, SignalEvent, TimeframeFrame, TimeframeId,
-    CH_BOTS_ENTRY_UPDATED, CH_EXECUTION_INTENTS, CH_FAST_DEPTH, CH_FUNNEL_SETUP,
-    CH_INDEX_UPDATES, CH_KLINES_CLOSED, CH_PRICE_UPDATES, CH_SIGNALS, KEY_BOTS_ENTRY,
-    KEY_WORKFLOWS_ENTRY_COMPILED, STREAM_DB_EVENTS, STREAM_DB_MAXLEN, WIRE_VERSION, xadd_json,
+    decode_bin, encode_bin, key_funnel_active, load_billing_config, ArmedSetup, BotSignalIntent,
+    EntryBotBinding, FastDepthTick, KlineClosedEvent, PriceTick, SignalEvent, TimeframeFrame,
+    TimeframeId, CH_BILLING_CONFIG_UPDATED, CH_BOTS_ENTRY_UPDATED, CH_EXECUTION_INTENTS,
+    CH_FAST_DEPTH, CH_FUNNEL_SETUP, CH_INDEX_UPDATES, CH_KLINES_CLOSED, CH_PRICE_UPDATES,
+    CH_SIGNALS, KEY_BOTS_ENTRY, KEY_CREDITS, KEY_WORKFLOWS_ENTRY_COMPILED, STREAM_DB_EVENTS,
+    STREAM_DB_MAXLEN, STREAM_USAGE_EVENTS, STREAM_USAGE_MAXLEN, WIRE_VERSION, xadd_json,
 };
 use crate::workflow::ir::{CompiledTrigger, CompiledWatcher, MultiEntryMode};
 use dashmap::DashMap;
@@ -12,9 +13,13 @@ use futures_util::StreamExt;
 use redis::AsyncCommands;
 use std::collections::{HashMap, HashSet};
 use std::env;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tracing::{error, info, warn};
 use uuid::Uuid;
+
+static LIVE_BILLING_READY: AtomicBool = AtomicBool::new(false);
+static LIVE_ENFORCE_CREDITS: AtomicBool = AtomicBool::new(true);
 
 /// Dedicated Stage-2 Entry Scanner (`Setup -> Entry -> Execution` and `Setup -> Entry` Signals-Only).
 ///
@@ -321,6 +326,21 @@ async fn evaluate_armed_for_symbol(
         );
 
         if !signals.is_empty() {
+            // Fail-closed if Admin has not published zb:billing:config
+            if !LIVE_BILLING_READY.load(Ordering::Relaxed) {
+                warn!("⛔ [entry_scanner] Blocked entry signal for {} — zb:billing:config not set in Admin", sym);
+                continue;
+            }
+            // Hard credit gate for Entry Scanner (no credits = no run)
+            if LIVE_ENFORCE_CREDITS.load(Ordering::Relaxed) && !binding.user_id.is_empty() {
+                let bal_micro: i64 = redis_conn
+                    .hget(KEY_CREDITS, &binding.user_id)
+                    .await
+                    .unwrap_or(0);
+                if bal_micro <= 0 {
+                    continue;
+                }
+            }
             if multi_entry_mode == MultiEntryMode::SingleEntry {
                 // Consume setup immediately so 1 Watch -> 1 Buy Signal
                 remove_armed_mem(&bot_id, sym, armed, armed_by_symbol);
@@ -338,11 +358,31 @@ async fn evaluate_armed_for_symbol(
                 });
                 xadd_json(redis_conn, STREAM_DB_EVENTS, STREAM_DB_MAXLEN, &trig_ev.to_string()).await;
                 if let Some(first_sig) = signals.into_iter().next() {
+                    let usage_ev = serde_json::json!({
+                        "kind": "ENTRY_SIGNAL",
+                        "idempotency_key": format!("entry:{}:{}", bot_id, first_sig.signal_id),
+                        "user_id": &binding.user_id,
+                        "bot_id": &bot_id,
+                        "workflow_id": &binding.entry_workflow_id,
+                        "symbol": sym,
+                        "ts": now_sec
+                    });
+                    xadd_json(redis_conn, STREAM_USAGE_EVENTS, STREAM_USAGE_MAXLEN, &usage_ev.to_string()).await;
                     emit_entry_signal(first_sig, binding, &setup, redis_conn).await;
                 }
             } else {
                 // Multi-Entry / Grid / DCA mode: keep symbol armed until TTL expires
                 for sig in signals {
+                    let usage_ev = serde_json::json!({
+                        "kind": "ENTRY_SIGNAL",
+                        "idempotency_key": format!("entry:{}:{}", bot_id, sig.signal_id),
+                        "user_id": &binding.user_id,
+                        "bot_id": &bot_id,
+                        "workflow_id": &binding.entry_workflow_id,
+                        "symbol": sym,
+                        "ts": now_sec
+                    });
+                    xadd_json(redis_conn, STREAM_USAGE_EVENTS, STREAM_USAGE_MAXLEN, &usage_ev.to_string()).await;
                     emit_entry_signal(sig, binding, &setup, redis_conn).await;
                 }
             }
@@ -403,8 +443,18 @@ pub async fn run() {
         }
     };
 
+    if let Some(init_bill) = load_billing_config(&mut cmd_conn).await {
+        LIVE_ENFORCE_CREDITS.store(init_bill.enforce_credits, Ordering::Relaxed);
+        LIVE_BILLING_READY.store(true, Ordering::Relaxed);
+        info!("💳 [entry_scanner] Credit enforcement: {}", init_bill.enforce_credits);
+    } else {
+        LIVE_BILLING_READY.store(false, Ordering::Relaxed);
+        warn!("⛔ [entry_scanner] zb:billing:config not set in Admin — fail-closed until published!");
+    }
+
     for ch in [
         CH_BOTS_ENTRY_UPDATED,
+        CH_BILLING_CONFIG_UPDATED,
         CH_FUNNEL_SETUP,
         CH_PRICE_UPDATES,
         CH_FAST_DEPTH,
@@ -472,6 +522,16 @@ pub async fn run() {
                             entry_wfs.len(),
                             armed.len()
                         );
+                    }
+                    CH_BILLING_CONFIG_UPDATED => {
+                        if let Some(cfg) = load_billing_config(&mut cmd_conn).await {
+                            LIVE_ENFORCE_CREDITS.store(cfg.enforce_credits, Ordering::Relaxed);
+                            LIVE_BILLING_READY.store(true, Ordering::Relaxed);
+                            info!("🔄 [entry_scanner] Hot-reloaded credit enforcement: {}", cfg.enforce_credits);
+                        } else {
+                            LIVE_BILLING_READY.store(false, Ordering::Relaxed);
+                            warn!("⛔ [entry_scanner] zb:billing:config cleared — fail-closed!");
+                        }
                     }
                     CH_FUNNEL_SETUP => {
                         if let Ok(setup) = decode_bin::<ArmedSetup>(payload) {

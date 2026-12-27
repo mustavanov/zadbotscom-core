@@ -27,6 +27,8 @@ async fn main() {
         "account_watcher",
         "transporter",
         "db_worker",
+        "usage_tracker",
+        "vault_relayer",
     ];
     let selected = parse_selected_services(&all);
 
@@ -79,6 +81,16 @@ async fn main() {
     if selected.contains("db_worker") {
         handles.push(tokio::spawn(async {
             core_engine::services::db_worker::run().await;
+        }));
+    }
+    if selected.contains("usage_tracker") {
+        handles.push(tokio::spawn(async {
+            core_engine::services::usage_tracker::run().await;
+        }));
+    }
+    if selected.contains("vault_relayer") {
+        handles.push(tokio::spawn(async {
+            core_engine::services::vault_relayer::run().await;
         }));
     }
 

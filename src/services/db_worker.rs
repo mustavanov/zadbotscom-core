@@ -397,6 +397,61 @@ enum DbEventEnvelope {
         #[serde(default)]
         reason: Option<String>,
     },
+    #[serde(rename = "CREDIT_USAGE")]
+    CreditUsage {
+        idempotency_key: String,
+        user_id: String,
+        event_type: String,
+        delta_micro_usd: i64,
+        #[serde(default)]
+        ref_id: Option<String>,
+        #[serde(default)]
+        meta: serde_json::Value,
+        ts: i64,
+    },
+    #[serde(rename = "VAULT_ACCOUNT_CREATED")]
+    VaultAccountCreated {
+        master_wallet: String,
+        trader_account: String,
+        #[serde(default)]
+        tx_hash: String,
+        ts: i64,
+    },
+    #[serde(rename = "VAULT_TRANSACTION")]
+    VaultTransaction {
+        tx_type: String,
+        trader_account: String,
+        #[serde(default)]
+        wallet_address: String,
+        #[serde(default)]
+        destination_address: String,
+        asset: String,
+        amount: f64,
+        tx_hash: String,
+        #[serde(default)]
+        block_number: Option<u64>,
+        #[serde(default)]
+        status: Option<String>,
+        ts: i64,
+    },
+    #[serde(rename = "WS_USER_EVENT")]
+    WsUserEvent {
+        user_id: String,
+        payload: serde_json::Value,
+    },
+    #[serde(rename = "CREATOR_EARNING")]
+    CreatorEarning {
+        idempotency_key: String,
+        creator_id: String,
+        buyer_user_id: String,
+        source_event: String,
+        gross_micro_usd: i64,
+        net_micro_usd: i64,
+        share_bps: i64,
+        #[serde(default)]
+        ref_id: Option<String>,
+        ts: i64,
+    },
 }
 
 async fn ensure_tables(pool: &PgPool) {
@@ -470,11 +525,222 @@ async fn ensure_tables(pool: &PgPool) {
         "CREATE INDEX IF NOT EXISTS idx_trades_bot_status ON trades (bot_id, status)",
         "CREATE INDEX IF NOT EXISTS idx_orders_trade ON orders (trade_id)",
         "CREATE INDEX IF NOT EXISTS idx_orders_bot_time ON orders (bot_id, created_at DESC)",
+        r#"
+        CREATE TABLE IF NOT EXISTS credit_accounts (
+            user_id TEXT PRIMARY KEY,
+            trader_account TEXT,
+            credits_micro_usd BIGINT NOT NULL DEFAULT 0,
+            auto_refill_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+            auto_refill_threshold_micro_usd BIGINT NOT NULL DEFAULT 1000000,
+            auto_refill_amount_micro_usd BIGINT NOT NULL DEFAULT 5000000,
+            updated_at BIGINT NOT NULL
+        )
+        "#,
+        r#"
+        CREATE TABLE IF NOT EXISTS credit_ledger (
+            id UUID PRIMARY KEY,
+            idempotency_key TEXT NOT NULL UNIQUE,
+            user_id TEXT NOT NULL,
+            event_type TEXT NOT NULL,
+            delta_micro_usd BIGINT NOT NULL,
+            balance_after_micro_usd BIGINT NOT NULL,
+            ref_id TEXT,
+            meta JSONB NOT NULL DEFAULT '{}'::jsonb,
+            created_at BIGINT NOT NULL
+        )
+        "#,
+        "CREATE INDEX IF NOT EXISTS idx_credit_ledger_user_time ON credit_ledger (user_id, created_at DESC)",
+        r#"
+        CREATE TABLE IF NOT EXISTS credit_snapshots (
+            snapshot_id BIGINT PRIMARY KEY,
+            merkle_root TEXT NOT NULL,
+            total_credits_micro_usd BIGINT NOT NULL,
+            user_count INT NOT NULL DEFAULT 0,
+            tx_hash TEXT,
+            leaves JSONB NOT NULL DEFAULT '[]'::jsonb,
+            created_at BIGINT NOT NULL
+        )
+        "#,
+        r#"
+        CREATE TABLE IF NOT EXISTS creator_earnings (
+            creator_id TEXT PRIMARY KEY,
+            available_micro_usd BIGINT NOT NULL DEFAULT 0,
+            lifetime_micro_usd BIGINT NOT NULL DEFAULT 0,
+            claimed_micro_usd BIGINT NOT NULL DEFAULT 0,
+            updated_at BIGINT NOT NULL
+        )
+        "#,
+        r#"
+        CREATE TABLE IF NOT EXISTS creator_earnings_ledger (
+            id UUID PRIMARY KEY,
+            idempotency_key TEXT NOT NULL UNIQUE,
+            creator_id TEXT NOT NULL,
+            buyer_user_id TEXT NOT NULL,
+            source_event TEXT NOT NULL,
+            gross_micro_usd BIGINT NOT NULL,
+            net_micro_usd BIGINT NOT NULL,
+            share_bps INT NOT NULL,
+            ref_id TEXT,
+            created_at BIGINT NOT NULL
+        )
+        "#,
+        "CREATE INDEX IF NOT EXISTS idx_creator_earnings_ledger_creator ON creator_earnings_ledger (creator_id, created_at DESC)",
     ];
     for sql in stmts {
         if let Err(e) = sqlx::query(sql).execute(pool).await {
             warn!("⚠️ [db_worker] Schema init warning: {}", e);
         }
+    }
+}
+
+/// Self-healing hydration: mirrors authoritative PostgreSQL `credit_accounts` into Redis `zb:credits`.
+async fn hydrate_credits_to_redis(pool: &PgPool, redis_conn: &mut redis::aio::ConnectionManager) {
+    if let Ok(rows) = sqlx::query_as::<_, (String, i64)>(
+        "SELECT user_id, credits_micro_usd FROM credit_accounts",
+    )
+    .fetch_all(pool)
+    .await
+    {
+        let mut count = 0usize;
+        for (uid, bal) in rows {
+            let _: redis::RedisResult<()> = redis::cmd("HSET")
+                .arg(crate::wire::KEY_CREDITS)
+                .arg(&uid)
+                .arg(bal)
+                .query_async(redis_conn)
+                .await;
+            count += 1;
+        }
+        if count > 0 {
+            info!("💳 [db_worker] Hydrated {} credit account(s) from PostgreSQL -> Redis {}", count, crate::wire::KEY_CREDITS);
+        }
+    }
+}
+
+/// Hydrates Admin `billing_config` (`_id: "global"`) from MongoDB -> Redis `zb:billing:config`
+/// on boot so a cold/restarted Redis immediately restores Admin rates without manual re-save.
+/// If MongoDB has no `billing_config` document yet, does nothing (stays strictly fail-closed).
+async fn hydrate_billing_config_to_redis(redis_conn: &mut redis::aio::ConnectionManager) {
+    let Ok(mongo_uri) = env::var("MONGODB_URI") else { return };
+    let Ok(mut opts) = mongodb::options::ClientOptions::parse(&mongo_uri).await else { return };
+    let db_name = opts
+        .default_database
+        .clone()
+        .or_else(|| env::var("MONGODB_DB").ok())
+        .unwrap_or_else(|| "zadbots".to_string());
+    opts.app_name = Some("zb_db_worker_billing_cfg".to_string());
+    let Ok(mc) = mongodb::Client::with_options(opts) else { return };
+    let coll = mc.database(&db_name).collection::<Document>("billing_config");
+    let Ok(Some(doc)) = coll.find_one(doc! { "_id": "global" }).await else { return };
+    let Ok(json_val) = mongodb::bson::from_document::<serde_json::Value>(doc) else { return };
+    let Ok(serialized) = serde_json::to_string(&json_val) else { return };
+    let _: redis::RedisResult<()> = redis::cmd("SET")
+        .arg(crate::wire::KEY_BILLING_CONFIG)
+        .arg(&serialized)
+        .query_async(redis_conn)
+        .await;
+    let _: redis::RedisResult<()> = redis::cmd("PUBLISH")
+        .arg(crate::wire::CH_BILLING_CONFIG_UPDATED)
+        .arg(&serialized)
+        .query_async(redis_conn)
+        .await;
+    info!(
+        "💳 [db_worker] Hydrated Admin billing_config from MongoDB -> Redis {}",
+        crate::wire::KEY_BILLING_CONFIG
+    );
+}
+
+/// Append-only, idempotent PostgreSQL credit ledger commit.
+/// Returns `Some(new_balance_micro_usd)` if newly applied, or `None` if duplicate idempotency_key.
+async fn apply_credit_ledger_entry(
+    pool: &PgPool,
+    idempotency_key: &str,
+    user_id: &str,
+    event_type: &str,
+    delta_micro_usd: i64,
+    ref_id: Option<&str>,
+    meta: &serde_json::Value,
+    ts: i64,
+) -> Option<i64> {
+    let Ok(mut tx) = pool.begin().await else {
+        return None;
+    };
+    let exists: Option<(Uuid,)> = sqlx::query_as(
+        "SELECT id FROM credit_ledger WHERE idempotency_key = $1",
+    )
+    .bind(idempotency_key)
+    .fetch_optional(&mut *tx)
+    .await
+    .ok()
+    .flatten();
+    if exists.is_some() {
+        let _ = tx.rollback().await;
+        return None;
+    }
+
+    let _ = sqlx::query(
+        r#"
+        INSERT INTO credit_accounts (user_id, credits_micro_usd, updated_at)
+        VALUES ($1, 0, $2)
+        ON CONFLICT (user_id) DO NOTHING
+        "#,
+    )
+    .bind(user_id)
+    .bind(ts)
+    .execute(&mut *tx)
+    .await;
+
+    let new_bal: i64 = match sqlx::query_as::<_, (i64,)>(
+        r#"
+        UPDATE credit_accounts
+        SET credits_micro_usd = GREATEST(0, credits_micro_usd + $2), updated_at = $3
+        WHERE user_id = $1
+        RETURNING credits_micro_usd
+        "#,
+    )
+    .bind(user_id)
+    .bind(delta_micro_usd)
+    .bind(ts)
+    .fetch_one(&mut *tx)
+    .await
+    {
+        Ok((b,)) => b,
+        Err(e) => {
+            warn!("⚠️ [db_worker] Failed to update credit_accounts for {}: {}", user_id, e);
+            let _ = tx.rollback().await;
+            return None;
+        }
+    };
+
+    let ledger_id = Uuid::new_v4();
+    if let Err(e) = sqlx::query(
+        r#"
+        INSERT INTO credit_ledger
+            (id, idempotency_key, user_id, event_type, delta_micro_usd, balance_after_micro_usd, ref_id, meta, created_at)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+        "#,
+    )
+    .bind(ledger_id)
+    .bind(idempotency_key)
+    .bind(user_id)
+    .bind(event_type)
+    .bind(delta_micro_usd)
+    .bind(new_bal)
+    .bind(ref_id)
+    .bind(meta)
+    .bind(ts)
+    .execute(&mut *tx)
+    .await
+    {
+        warn!("⚠️ [db_worker] Failed to insert credit_ledger {}: {}", idempotency_key, e);
+        let _ = tx.rollback().await;
+        return None;
+    }
+
+    if tx.commit().await.is_ok() {
+        Some(new_bal)
+    } else {
+        None
     }
 }
 
@@ -751,6 +1017,11 @@ pub async fn run() {
     let mut last_log_flush = Instant::now();
     let mut log_seq: u64 = 0;
 
+    if let Some(pool) = &pg_pool {
+        hydrate_credits_to_redis(pool, &mut conn).await;
+    }
+    hydrate_billing_config_to_redis(&mut conn).await;
+
     const DB_GROUP: &str = "db_workers";
     const DB_CONSUMER: &str = "db_worker_1";
     xgroup_ensure(&mut conn, STREAM_DB_EVENTS, DB_GROUP).await;
@@ -947,6 +1218,295 @@ pub async fn run() {
                         | Ok(DbEventEnvelope::SetupExpired { .. })
                         | Ok(DbEventEnvelope::BotStatusChanged { .. })
                         | Ok(DbEventEnvelope::IntegrationStatusChanged { .. }) => {}
+                        Ok(DbEventEnvelope::VaultAccountCreated {
+                            master_wallet,
+                            trader_account,
+                            tx_hash,
+                            ts,
+                        }) => {
+                            if let Ok(mongo_uri) = env::var("MONGODB_URI") {
+                                if let Ok(mut opts) = mongodb::options::ClientOptions::parse(&mongo_uri).await {
+                                    let db_name = opts
+                                        .default_database
+                                        .clone()
+                                        .or_else(|| env::var("MONGODB_DB").ok())
+                                        .unwrap_or_else(|| "zadbots".to_string());
+                                    opts.app_name = Some("zb_db_worker_vault".to_string());
+                                    if let Ok(mc) = mongodb::Client::with_options(opts) {
+                                        let mdb = mc.database(&db_name);
+                                        let users = mdb.collection::<Document>("users");
+                                        let mw_re = mongodb::bson::Regex {
+                                            pattern: format!("^{}$", master_wallet),
+                                            options: "i".to_string(),
+                                        };
+                                        let _ = users
+                                            .update_one(
+                                                doc! { "masterWallet": &mw_re },
+                                                doc! { "$set": { "traderAccount": &trader_account, "updatedAt": ts } },
+                                            )
+                                            .await;
+                                        let _ = sqlx::query(
+                                            "UPDATE credit_accounts SET trader_account = $1, updated_at = $2 WHERE trader_account IS NULL AND user_id IN (SELECT user_id FROM credit_accounts LIMIT 0)",
+                                        )
+                                        .bind(&trader_account)
+                                        .bind(ts)
+                                        .execute(pool)
+                                        .await;
+                                        info!(
+                                            "🏦 [db_worker] Synced Vault {} -> masterWallet {} (tx={})",
+                                            trader_account, master_wallet, tx_hash
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        Ok(DbEventEnvelope::VaultTransaction {
+                            tx_type,
+                            trader_account,
+                            wallet_address,
+                            destination_address,
+                            asset,
+                            amount,
+                            tx_hash,
+                            block_number,
+                            status,
+                            ts,
+                        }) => {
+                            if let Ok(mongo_uri) = env::var("MONGODB_URI") {
+                                if let Ok(mut opts) = mongodb::options::ClientOptions::parse(&mongo_uri).await {
+                                    let db_name = opts
+                                        .default_database
+                                        .clone()
+                                        .or_else(|| env::var("MONGODB_DB").ok())
+                                        .unwrap_or_else(|| "zadbots".to_string());
+                                    opts.app_name = Some("zb_db_worker_tx".to_string());
+                                    if let Ok(mc) = mongodb::Client::with_options(opts) {
+                                        let mdb = mc.database(&db_name);
+                                        let wallets = mdb.collection::<Document>("wallets");
+                                        let acct_re = mongodb::bson::Regex {
+                                            pattern: format!("^{}$", trader_account),
+                                            options: "i".to_string(),
+                                        };
+                                        let user_oid = wallets
+                                            .find_one(doc! {
+                                                "$or": [
+                                                    { "smart_contract": &acct_re },
+                                                    { "trader_contract": &acct_re }
+                                                ]
+                                            })
+                                            .await
+                                            .ok()
+                                            .flatten()
+                                            .and_then(|d| d.get("userId").cloned());
+
+                                        let txs = mdb.collection::<Document>("transactions");
+                                        let status_str = status.unwrap_or_else(|| "COMPLETED".to_string());
+                                        let mut set_doc = doc! {
+                                            "walletAddress": if wallet_address.is_empty() { &trader_account } else { &wallet_address },
+                                            "traderAccount": &trader_account,
+                                            "type": &tx_type,
+                                            "category": "USER",
+                                            "amount": amount,
+                                            "netAmount": amount,
+                                            "asset": &asset,
+                                            "status": &status_str,
+                                            "destinationAddress": &destination_address,
+                                            "networkHash": &tx_hash,
+                                            "updatedAt": ts,
+                                        };
+                                        let user_id_str = user_oid.as_ref().and_then(|b| match b {
+                                            mongodb::bson::Bson::ObjectId(oid) => Some(oid.to_hex()),
+                                            mongodb::bson::Bson::String(s) => Some(s.clone()),
+                                            _ => None,
+                                        });
+                                        if let Some(uid) = user_oid {
+                                            set_doc.insert("userId", uid);
+                                        }
+                                        if let Some(bn) = block_number {
+                                            set_doc.insert("blockNumber", bn as i64);
+                                        }
+                                        let upsert_res = txs
+                                            .update_one(
+                                                doc! { "networkHash": &tx_hash, "type": &tx_type },
+                                                doc! {
+                                                    "$set": set_doc,
+                                                    "$setOnInsert": { "createdAt": ts }
+                                                },
+                                            )
+                                            .upsert(true)
+                                            .await;
+                                        info!(
+                                            "💰 [db_worker] Recorded {} {} {} for vault {} (tx={})",
+                                            tx_type, amount, asset, trader_account, tx_hash
+                                        );
+                                        // Push real-time WebSocket notification only for genuinely new inserts (never on reboot rescan)
+                                        // Skip CREDIT_TOPUP here since CREDIT_UPDATED already notifies the user
+                                        if let Ok(res) = upsert_res {
+                                            if res.upserted_id.is_some() && !tx_type.eq_ignore_ascii_case("CREDIT_TOPUP") {
+                                                if let Some(uid) = user_id_str {
+                                                    let ws_msg = serde_json::json!({
+                                                        "type": "VAULT_TRANSACTION",
+                                                        "txType": &tx_type,
+                                                        "asset": &asset,
+                                                        "amount": amount,
+                                                        "txHash": &tx_hash,
+                                                        "traderAccount": &trader_account,
+                                                        "destinationAddress": &destination_address,
+                                                        "status": &status_str,
+                                                        "ts": ts,
+                                                    });
+                                                    ws_hub.publish_to_user(&uid, ws_msg.to_string());
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Ok(DbEventEnvelope::WsUserEvent { user_id, payload }) => {
+                            ws_hub.publish_to_user(&user_id, payload.to_string());
+                        }
+                        Ok(DbEventEnvelope::CreatorEarning {
+                            idempotency_key,
+                            creator_id,
+                            buyer_user_id,
+                            source_event,
+                            gross_micro_usd,
+                            net_micro_usd,
+                            share_bps,
+                            ref_id,
+                            ts,
+                        }) => {
+                            if net_micro_usd > 0 && !creator_id.trim().is_empty() {
+                                if let Ok(mut tx) = pool.begin().await {
+                                    let dup: Option<(Uuid,)> = sqlx::query_as(
+                                        "SELECT id FROM creator_earnings_ledger WHERE idempotency_key = $1",
+                                    )
+                                    .bind(&idempotency_key)
+                                    .fetch_optional(&mut *tx)
+                                    .await
+                                    .ok()
+                                    .flatten();
+                                    if dup.is_none() {
+                                        let _ = sqlx::query(
+                                            "INSERT INTO creator_earnings (creator_id, available_micro_usd, lifetime_micro_usd, claimed_micro_usd, updated_at) VALUES ($1, $2, $2, 0, $3) ON CONFLICT (creator_id) DO UPDATE SET available_micro_usd = creator_earnings.available_micro_usd + EXCLUDED.available_micro_usd, lifetime_micro_usd = creator_earnings.lifetime_micro_usd + EXCLUDED.lifetime_micro_usd, updated_at = EXCLUDED.updated_at",
+                                        )
+                                        .bind(&creator_id)
+                                        .bind(net_micro_usd)
+                                        .bind(ts)
+                                        .execute(&mut *tx)
+                                        .await;
+                                        let _ = sqlx::query(
+                                            "INSERT INTO creator_earnings_ledger (id, idempotency_key, creator_id, buyer_user_id, source_event, gross_micro_usd, net_micro_usd, share_bps, ref_id, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+                                        )
+                                        .bind(Uuid::new_v4())
+                                        .bind(&idempotency_key)
+                                        .bind(&creator_id)
+                                        .bind(&buyer_user_id)
+                                        .bind(&source_event)
+                                        .bind(gross_micro_usd)
+                                        .bind(net_micro_usd)
+                                        .bind(share_bps as i32)
+                                        .bind(ref_id.as_deref())
+                                        .bind(ts)
+                                        .execute(&mut *tx)
+                                        .await;
+                                        let _ = tx.commit().await;
+                                    } else {
+                                        let _ = tx.rollback().await;
+                                    }
+                                }
+                            }
+                        }
+                        Ok(DbEventEnvelope::CreditUsage {
+                            idempotency_key,
+                            user_id,
+                            event_type,
+                            delta_micro_usd,
+                            ref_id,
+                            meta,
+                            ts,
+                        }) => {
+                            if let Some(new_bal) = apply_credit_ledger_entry(
+                                pool,
+                                &idempotency_key,
+                                &user_id,
+                                &event_type,
+                                delta_micro_usd,
+                                ref_id.as_deref(),
+                                &meta,
+                                ts,
+                            )
+                            .await
+                            {
+                                let _: redis::RedisResult<()> = redis::cmd("HSET")
+                                    .arg(crate::wire::KEY_CREDITS)
+                                    .arg(&user_id)
+                                    .arg(new_bal)
+                                    .query_async(&mut conn)
+                                    .await;
+                                let ws_msg = serde_json::json!({
+                                    "type": "CREDIT_UPDATED",
+                                    "creditsMicroUsd": new_bal,
+                                    "deltaMicroUsd": delta_micro_usd,
+                                    "eventType": event_type,
+                                });
+                                ws_hub.publish_to_user(&user_id, ws_msg.to_string());
+
+                                // Automatic Credit Refill trigger when a debit drops balance below user's threshold
+                                if delta_micro_usd < 0 {
+                                    let cfg_row: Option<(Option<String>, bool, i64, i64)> = sqlx::query_as(
+                                        "SELECT trader_account, auto_refill_enabled, auto_refill_threshold_micro_usd, auto_refill_amount_micro_usd FROM credit_accounts WHERE user_id = $1 LIMIT 1",
+                                    )
+                                    .bind(&user_id)
+                                    .fetch_optional(pool)
+                                    .await
+                                    .ok()
+                                    .flatten();
+
+                                    if let Some((Some(trader_acct), true, thr_micro, amt_micro)) = cfg_row {
+                                        let acct_clean = trader_acct.trim();
+                                        if !acct_clean.is_empty() && new_bal < thr_micro && amt_micro >= 1_000_000 {
+                                            let lock_key = format!("zb:credits:refill_lock:{}", user_id);
+                                            let locked: redis::RedisResult<Option<String>> = redis::cmd("SET")
+                                                .arg(&lock_key)
+                                                .arg("1")
+                                                .arg("EX")
+                                                .arg(60)
+                                                .arg("NX")
+                                                .query_async(&mut conn)
+                                                .await;
+                                            if matches!(locked, Ok(Some(_))) {
+                                                let usdt = env::var("USDT_CONTRACT")
+                                                    .or_else(|_| env::var("BSC_USDT_ADDRESS"))
+                                                    .unwrap_or_else(|_| "0x55d398326f99059fF775485246999027B3197955".to_string());
+                                                let amt_usd = (amt_micro as f64) / 1_000_000.0;
+                                                let order_ref = format!("autorefill_{}_{}", user_id, ts);
+                                                // Leave `recipient` empty so `vault_relayer` resolves live ZADParams.treasury() on-chain
+                                                let task = serde_json::json!({
+                                                    "id": format!("task_refill_{}_{}", user_id, ts),
+                                                    "taskType": "CHECKOUT_PAY",
+                                                    "payload": {
+                                                        "userId": &user_id,
+                                                        "traderAccount": acct_clean,
+                                                        "tokenAddress": usdt,
+                                                        "recipient": "",
+                                                        "amount": format!("{:.6}", amt_usd),
+                                                        "feePlan": "CREDIT_TOPUP",
+                                                        "orderRef": order_ref
+                                                    }
+                                                });
+                                                crate::wire::xadd_json(&mut conn, "stream:onchain:tasks", 10_000, &task.to_string()).await;
+                                                info!(
+                                                    "🔄 [db_worker] Auto-Refill triggered for user={} | bal={} < thr={} | adding ${:.2}",
+                                                    user_id, new_bal, thr_micro, amt_usd
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         Ok(DbEventEnvelope::SignalEmitted { signal }) => {
                             persist_signal(pool, &signal).await;
                             let ind_map: HashMap<&str, f64> = signal

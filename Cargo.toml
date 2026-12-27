@@ -29,6 +29,10 @@ hmac = "0.12"
 hex = "0.4"
 base64 = "0.22"
 zeroize = { version = "1.8", features = ["derive"] }
+k256 = { version = "0.13", features = ["ecdsa"] }
+ring = "0.17"
+sha3 = "0.10"
+thiserror = "1.0"
 
 [[bin]]
 name = "core"
@@ -69,3 +73,11 @@ path = "src/bin/db_worker.rs"
 [[bin]]
 name = "filters_sync"
 path = "src/bin/filters_sync.rs"
+
+[[bin]]
+name = "vault_relayer"
+path = "src/bin/vault_relayer.rs"
+
+[[bin]]
+name = "usage_tracker"
+path = "src/bin/usage_tracker.rs"

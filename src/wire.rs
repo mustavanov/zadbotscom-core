@@ -43,6 +43,88 @@ pub const CH_TRANSPORTER_CMD: &str = "zb:pub:transporter:cmd";
 pub const CH_EXEC_FILLS: &str = "zb:pub:exec:fills";
 pub const CH_FORCE_CLOSE: &str = "zb:exec:force_close";
 
+// Usage Credits Hot-Path Mirror, Usage Stream & Admin-Managed Fail-Closed Billing Config
+pub const KEY_CREDITS: &str = "zb:credits";
+pub const KEY_BILLING_CONFIG: &str = "zb:billing:config";
+pub const CH_BILLING_CONFIG_UPDATED: &str = "zb:pub:billing:config_updated";
+pub const STREAM_USAGE_EVENTS: &str = "zb:xstream:usage:events";
+pub const STREAM_USAGE_MAXLEN: usize = 50_000;
+
+/// Volume-tiered execution fee rule configured in Admin (always uncapped).
+/// `max_notional_usd == 0.0` means unlimited upper bound (e.g. `$1,000+`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExecFeeTier {
+    pub min_notional_usd: f64,
+    #[serde(default)]
+    pub max_notional_usd: f64,
+    pub fee_pct: f64,
+}
+
+/// Strict Admin-controlled billing configuration stored in Redis `zb:billing:config`.
+/// ZERO hardcoded fallbacks — if missing in Redis, engines fail-closed for new signals/entries
+/// (while open positions / exits are NEVER blocked).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BillingConfig {
+    pub signal_cost_micro_usd: i64,
+    #[serde(default)]
+    pub entry_signal_cost_micro_usd: i64,
+    #[serde(default)]
+    pub exec_fee_tiers: Vec<ExecFeeTier>,
+    #[serde(default)]
+    pub smart_setup_cost_micro_usd: i64,
+    #[serde(default)]
+    pub max_creator_fee_per_run_micro_usd: i64,
+    #[serde(default)]
+    pub creator_share_bps: i64,
+    #[serde(default)]
+    pub min_creator_payout_micro_usd: i64,
+    pub enforce_credits: bool,
+}
+
+impl BillingConfig {
+    /// Resolves the matching execution fee % for `notional_usdt` from Admin `exec_fee_tiers`.
+    /// Returns `0.0` if no tier matches.
+    pub fn resolve_exec_fee_pct(&self, notional_usdt: f64) -> f64 {
+        let n = notional_usdt.max(0.0);
+        for tier in &self.exec_fee_tiers {
+            let above_min = n >= tier.min_notional_usd;
+            let below_max = tier.max_notional_usd <= 0.0 || n < tier.max_notional_usd;
+            if above_min && below_max {
+                return tier.fee_pct.max(0.0);
+            }
+        }
+        // Fallback to highest tier if notional equals/exceeds all defined bands
+        self.exec_fee_tiers
+            .iter()
+            .max_by(|a, b| a.min_notional_usd.total_cmp(&b.min_notional_usd))
+            .map(|t| t.fee_pct.max(0.0))
+            .unwrap_or(0.0)
+    }
+
+    /// Computes uncapped execution entry cost in micro-USD from the matching Admin tier.
+    pub fn estimate_exec_cost_micro_usd(&self, notional_usdt: f64) -> i64 {
+        let pct = self.resolve_exec_fee_pct(notional_usdt);
+        if pct <= 0.0 || notional_usdt <= 0.0 {
+            return 0;
+        }
+        ((notional_usdt * (pct / 100.0)) * 1_000_000.0).round() as i64
+    }
+}
+
+/// Loads live admin-configured billing rates from Redis `zb:billing:config`.
+/// Returns `None` if not configured in Admin (fail-closed: no hardcoded fallbacks).
+pub async fn load_billing_config(conn: &mut redis::aio::ConnectionManager) -> Option<BillingConfig> {
+    let raw: Option<String> = redis::cmd("GET")
+        .arg(KEY_BILLING_CONFIG)
+        .query_async(conn)
+        .await
+        .ok()
+        .flatten();
+    raw.and_then(|s| serde_json::from_str::<BillingConfig>(&s).ok())
+}
+
 #[inline]
 pub fn key_cred_envelope(cred_id: &str) -> String {
     format!("zb:creds:enc:{}", cred_id)
