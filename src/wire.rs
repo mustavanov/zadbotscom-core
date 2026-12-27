@@ -42,6 +42,23 @@ pub const CH_FUNNEL_SETUP: &str = "zb:pub:funnel:setup";
 pub const CH_TRANSPORTER_CMD: &str = "zb:pub:transporter:cmd";
 pub const CH_EXEC_FILLS: &str = "zb:pub:exec:fills";
 pub const CH_FORCE_CLOSE: &str = "zb:exec:force_close";
+pub const CH_EXTERNAL_RECONCILE: &str = "zb:exec:external_reconcile";
+
+/// Published by `account_watcher` when a non-ZADBOTS exchange balance drop or manual SELL occurs,
+/// so `executor` can reconcile open Spot positions (`CLOSED_EXTERNALLY` or partial qty trim).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExternalReconcileEvent {
+    pub cred_id: String,
+    pub symbol: String,
+    pub exchange_total_qty: f64,
+    #[serde(default)]
+    pub manual_sold_qty: f64,
+    #[serde(default)]
+    pub manual_fill_price: f64,
+    #[serde(default)]
+    pub manual_order_id: Option<String>,
+    pub ts_ms: i64,
+}
 
 // Usage Credits Hot-Path Mirror, Usage Stream & Admin-Managed Fail-Closed Billing Config
 pub const KEY_CREDITS: &str = "zb:credits";

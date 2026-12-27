@@ -1,8 +1,9 @@
 use crate::crypto::{decrypt_credential_envelope, hmac_sha256_hex, CredentialEnvelope};
 use crate::wire::{
     decode_bin, encode_bin, key_account_balance, key_cred_envelope, key_price, xadd_bin, xadd_json,
-    FillEvent, PriceTick, CH_BOTS_EXEC_UPDATED, KEY_BOTS_EXEC, STREAM_DB_EVENTS, STREAM_DB_MAXLEN,
-    STREAM_EXEC_FILLS, STREAM_EXEC_MAXLEN, WIRE_VERSION,
+    ExternalReconcileEvent, FillEvent, PriceTick, CH_BOTS_EXEC_UPDATED, CH_EXTERNAL_RECONCILE,
+    KEY_BOTS_EXEC, STREAM_DB_EVENTS, STREAM_DB_MAXLEN, STREAM_EXEC_FILLS, STREAM_EXEC_MAXLEN,
+    WIRE_VERSION,
 };
 use crate::workflow::exec_ir::CompiledBotExec;
 use futures_util::{SinkExt, StreamExt};
@@ -104,6 +105,9 @@ async fn run_binance_user_stream(
 
         // 1. Spot balance sync -> zb:account:balance:<cred_id> + durable BALANCE_UPDATED event
         let mut local_balances: HashMap<String, f64> = HashMap::new();
+        let mut local_locked: HashMap<String, f64> = HashMap::new();
+        // Tracks recent non-zb_ manual SELL fills: symbol -> (cum_qty, avg_px, order_id, ts_ms)
+        let mut last_external_sell: HashMap<String, (f64, f64, String, i64)> = HashMap::new();
         let ts = synced_now_ms(time_offset_ms);
         let qs = format!("timestamp={}&recvWindow=5000", ts);
         let sig = hmac_sha256_hex(&cred.api_secret, &qs);
@@ -127,8 +131,16 @@ async fn run_binance_user_stream(
                             .and_then(|v| v.as_str())
                             .and_then(|x| x.parse::<f64>().ok())
                             .unwrap_or(0.0);
-                        if !asset.is_empty() && (free > 0.0 || asset == "USDT" || asset == "USDC") {
+                        let locked = b
+                            .get("locked")
+                            .and_then(|v| v.as_str())
+                            .and_then(|x| x.parse::<f64>().ok())
+                            .unwrap_or(0.0);
+                        if !asset.is_empty() && (free > 0.0 || locked > 0.0 || asset == "USDT" || asset == "USDC") {
                             local_balances.insert(asset.clone(), free);
+                            if locked > 0.0 {
+                                local_locked.insert(asset.clone(), locked);
+                            }
                             let _: redis::RedisResult<()> = redis::cmd("HSET")
                                 .arg(key_account_balance(&cred_id))
                                 .arg(&asset)
@@ -242,14 +254,24 @@ async fn run_binance_user_stream(
                         "outboundAccountPosition" => {
                             if let Some(arr) = ev.get("B").and_then(|v| v.as_array()) {
                                 let mut changed = false;
+                                let now_ms = chrono::Utc::now().timestamp_millis();
                                 for bal in arr {
                                     let asset = bal.get("a").and_then(|v| v.as_str()).unwrap_or("").to_uppercase();
                                     let free = bal.get("f").and_then(|v| v.as_str()).and_then(|x| x.parse::<f64>().ok()).unwrap_or(0.0);
+                                    let locked = bal.get("l").and_then(|v| v.as_str()).and_then(|x| x.parse::<f64>().ok()).unwrap_or(0.0);
                                     if !asset.is_empty() {
+                                        let prev_total = local_balances.get(&asset).copied().unwrap_or(0.0)
+                                            + local_locked.get(&asset).copied().unwrap_or(0.0);
+                                        let new_total = (free + locked).max(0.0);
                                         if free > 0.0 || asset == "USDT" || asset == "USDC" {
                                             local_balances.insert(asset.clone(), free);
                                         } else {
                                             local_balances.remove(&asset);
+                                        }
+                                        if locked > 0.0 {
+                                            local_locked.insert(asset.clone(), locked);
+                                        } else {
+                                            local_locked.remove(&asset);
                                         }
                                         changed = true;
                                         let _: redis::RedisResult<()> = redis::cmd("HSET")
@@ -258,6 +280,41 @@ async fn run_binance_user_stream(
                                             .arg(free)
                                             .query_async(&mut redis_conn)
                                             .await;
+
+                                        // Notify executor if a non-quote asset's total balance (free + locked) dropped
+                                        if !matches!(asset.as_str(), "USDT" | "USDC" | "BUSD" | "FDUSD")
+                                            && new_total + 1e-12 < prev_total
+                                        {
+                                            let (sold_qty, fill_px, ext_oid) =
+                                                if let Some((q, px, oid, ts)) = last_external_sell.get(&asset) {
+                                                    if now_ms - *ts <= 10_000 {
+                                                        (*q, *px, Some(oid.clone()))
+                                                    } else {
+                                                        (0.0, 0.0, None)
+                                                    }
+                                                } else {
+                                                    (0.0, 0.0, None)
+                                                };
+                                            if ext_oid.is_some() {
+                                                last_external_sell.remove(&asset);
+                                            }
+                                            let rec = ExternalReconcileEvent {
+                                                cred_id: cred_id.clone(),
+                                                symbol: asset.clone(),
+                                                exchange_total_qty: new_total,
+                                                manual_sold_qty: sold_qty,
+                                                manual_fill_price: fill_px,
+                                                manual_order_id: ext_oid,
+                                                ts_ms: now_ms,
+                                            };
+                                            if let Ok(js) = serde_json::to_string(&rec) {
+                                                let _: redis::RedisResult<()> = redis::cmd("PUBLISH")
+                                                    .arg(CH_EXTERNAL_RECONCILE)
+                                                    .arg(js)
+                                                    .query_async(&mut redis_conn)
+                                                    .await;
+                                            }
+                                        }
                                     }
                                 }
                                 if changed {
@@ -295,6 +352,25 @@ async fn run_binance_user_stream(
                                     .arg(delta)
                                     .query_async(&mut redis_conn)
                                     .await;
+                                if delta < 0.0 && !matches!(asset.as_str(), "USDT" | "USDC" | "BUSD" | "FDUSD") {
+                                    let new_total = next_val + local_locked.get(&asset).copied().unwrap_or(0.0);
+                                    let rec = ExternalReconcileEvent {
+                                        cred_id: cred_id.clone(),
+                                        symbol: asset.clone(),
+                                        exchange_total_qty: new_total,
+                                        manual_sold_qty: delta.abs(),
+                                        manual_fill_price: 0.0,
+                                        manual_order_id: None,
+                                        ts_ms: chrono::Utc::now().timestamp_millis(),
+                                    };
+                                    if let Ok(js) = serde_json::to_string(&rec) {
+                                        let _: redis::RedisResult<()> = redis::cmd("PUBLISH")
+                                            .arg(CH_EXTERNAL_RECONCILE)
+                                            .arg(js)
+                                            .query_async(&mut redis_conn)
+                                            .await;
+                                    }
+                                }
                                 let bal_ev = serde_json::json!({
                                     "type": "BALANCE_UPDATED",
                                     "integration_id": &cred_id,
@@ -324,8 +400,24 @@ async fn run_binance_user_stream(
                                     cid = orig.to_string();
                                 }
                             }
-                            // Only route ZADBOLT-tagged orders (`zb_...`); ignore manual user phone orders
+                            // Capture non-ZADBOTS manual SELL fills so outboundAccountPosition carries exact exit price & qty
                             if !cid.starts_with("zb_") {
+                                if side == "SELL" && status == "FILLED" {
+                                    let raw_sym = ev.get("s").and_then(|v| v.as_str()).unwrap_or("");
+                                    let base_sym = normalize_symbol(raw_sym);
+                                    let oid = ev.get("i").map(|v| v.to_string()).unwrap_or_default();
+                                    let last_qty = ev.get("l").and_then(|v| v.as_str()).and_then(|x| x.parse::<f64>().ok()).unwrap_or(0.0);
+                                    let last_px = ev.get("L").and_then(|v| v.as_str()).and_then(|x| x.parse::<f64>().ok()).unwrap_or(0.0);
+                                    let cum_qty = ev.get("z").and_then(|v| v.as_str()).and_then(|x| x.parse::<f64>().ok()).unwrap_or(last_qty).max(last_qty);
+                                    let cum_quote = ev.get("Z").and_then(|v| v.as_str()).and_then(|x| x.parse::<f64>().ok()).unwrap_or(0.0);
+                                    let avg_px = if cum_qty > 0.0 && cum_quote > 0.0 { cum_quote / cum_qty } else { last_px };
+                                    if !base_sym.is_empty() && cum_qty > 0.0 {
+                                        last_external_sell.insert(
+                                            base_sym,
+                                            (cum_qty, avg_px, oid, chrono::Utc::now().timestamp_millis()),
+                                        );
+                                    }
+                                }
                                 continue;
                             }
                             let oid = ev.get("i").map(|v| v.to_string()).unwrap_or_default();

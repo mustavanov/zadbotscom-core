@@ -1,9 +1,10 @@
 use crate::wire::{
     decode_bin, encode_bin, key_account_balance, key_bot_wallet, key_close_lock, key_live_trades,
     key_live_trades_by_sym, xack_ids, xadd_bin, xadd_json, xgroup_ensure, xread_group_bytes,
-    BotSignalIntent, FillEvent, KlineBar, KlineClosedEvent, LiveTrade, PriceTick, SignalTarget,
-    SymbolFilter, TimeframeFrame, TimeframeId, TransporterCommand, CH_BOTS_EXEC_UPDATED,
-    CH_EXECUTION_INTENTS, CH_FORCE_CLOSE, CH_INDEX_UPDATES, CH_KLINES_CLOSED, CH_PRICE_UPDATES,
+    BotSignalIntent, ExternalReconcileEvent, FillEvent, KlineBar, KlineClosedEvent, LiveTrade,
+    PriceTick, SignalTarget, SymbolFilter, TimeframeFrame, TimeframeId, TransporterCommand,
+    CH_BOTS_EXEC_UPDATED, CH_EXECUTION_INTENTS, CH_EXTERNAL_RECONCILE, CH_FORCE_CLOSE,
+    CH_INDEX_UPDATES, CH_KLINES_CLOSED, CH_PRICE_UPDATES,
     KEY_BOTS_EXEC, KEY_CREDITS, KEY_EXCHANGE_FILTERS_BINANCE, CH_BILLING_CONFIG_UPDATED,
     load_billing_config, BillingConfig, STREAM_DB_EVENTS, STREAM_DB_MAXLEN, STREAM_EXEC_FILLS,
     STREAM_EXEC_MAXLEN, STREAM_TRANSPORTER_CMD, STREAM_USAGE_EVENTS, STREAM_USAGE_MAXLEN,
@@ -1612,6 +1613,277 @@ async fn handle_fill_event(
             ),
         )
         .await;
+    } else if matches!(fill.status.as_str(), "REJECTED" | "CANCELED" | "EXPIRED") {
+        let _: redis::RedisResult<()> = redis_conn.hdel(KEY_CID_MAP, &fill.client_order_id).await;
+        let err_lc = fill
+            .error_msg
+            .as_deref()
+            .unwrap_or("")
+            .to_lowercase();
+        if err_lc.contains("insufficient balance") || err_lc.contains("-2010") {
+            let fallback_px = if fill.executed_price > 0.0 {
+                fill.executed_price
+            } else {
+                trade.entry_price
+            };
+            close_trade_externally(
+                bot_id,
+                trade_id,
+                &mut trade,
+                fallback_px,
+                "exchange reported insufficient balance on exit",
+                redis_conn,
+            )
+            .await;
+        } else {
+            // Transient rejection/cancel -> revert to OPEN so exit engine can retry cleanly
+            trade.status = "OPEN".to_string();
+            if let Ok(nb) = encode_bin(&trade) {
+                let _: redis::RedisResult<()> = redis_conn
+                    .hset(key_live_trades(bot_id), trade_id, nb)
+                    .await;
+            }
+            warn!(
+                "⚠️ [executor] Exit {} for bot={} {} ({}) — reverted to OPEN for retry",
+                fill.status,
+                bot_id,
+                trade.symbol,
+                fill.error_msg.as_deref().unwrap_or(&fill.status)
+            );
+        }
+    }
+}
+
+/// Cleanly closes a Spot position that was sold or moved externally on the exchange,
+/// releasing `used_usdt` and `open:<symbol>` so the bot never gets stuck.
+async fn close_trade_externally(
+    bot_id: &str,
+    trade_id: &str,
+    trade: &mut LiveTrade,
+    exit_px: f64,
+    detail: &str,
+    redis_conn: &mut redis::aio::ConnectionManager,
+) {
+    let now_sec = chrono::Utc::now().timestamp();
+    let final_px = if exit_px > 0.0 { exit_px } else { trade.entry_price };
+    let qty = trade.remaining_qty.max(trade.net_qty);
+    let gross_pnl = (final_px - trade.entry_price) * qty;
+    let net_pnl = gross_pnl - trade.fee_usdt;
+    let pnl_pct = if trade.notional_usdt > 0.0 {
+        (net_pnl / trade.notional_usdt) * 100.0
+    } else {
+        0.0
+    };
+    let sym_field = format!("open:{}", trade.symbol);
+
+    let _: redis::RedisResult<()> = redis_conn.hdel(key_live_trades(bot_id), trade_id).await;
+    let _: redis::RedisResult<()> = redis_conn
+        .srem(
+            key_live_trades_by_sym(&trade.symbol),
+            format!("{}:{}", bot_id, trade_id),
+        )
+        .await;
+    let _: redis::RedisResult<()> = redis::cmd("HINCRBYFLOAT")
+        .arg(key_bot_wallet(bot_id))
+        .arg("used_usdt")
+        .arg(-trade.notional_usdt)
+        .query_async(redis_conn)
+        .await;
+    let _: redis::RedisResult<()> = redis::cmd("HINCRBYFLOAT")
+        .arg(key_bot_wallet(bot_id))
+        .arg("realized_pnl_usdt")
+        .arg(net_pnl)
+        .query_async(redis_conn)
+        .await;
+    let _: redis::RedisResult<()> = redis::cmd("HINCRBY")
+        .arg(key_bot_wallet(bot_id))
+        .arg(&sym_field)
+        .arg(-1)
+        .query_async(redis_conn)
+        .await;
+
+    push_db_event(
+        redis_conn,
+        serde_json::json!({
+            "type": "TRADE_CLOSED",
+            "trade_id": trade.trade_id,
+            "exit_price": final_px,
+            "realized_pnl_usdt": net_pnl,
+            "realized_pnl_pct": pnl_pct,
+            "fee_usdt": trade.fee_usdt,
+            "exit_reason": "CLOSED_EXTERNALLY",
+            "closed_at": now_sec
+        }),
+    )
+    .await;
+
+    warn!(
+        "🔄 [executor] Position CLOSED_EXTERNALLY | bot={} | {} @ {:.6} | PnL={:+.2} USDT ({:+.2}%) | {}",
+        bot_id, trade.symbol, final_px, net_pnl, pnl_pct, detail
+    );
+    crate::wire::emit_bot_log(
+        redis_conn,
+        bot_id,
+        "EXIT",
+        "WARN",
+        &trade.symbol,
+        format!(
+            "Position closed externally on exchange ({}) @ {:.6} · est. PnL {:+.2} USDT ({:+.2}%)",
+            detail, final_px, net_pnl, pnl_pct
+        ),
+    )
+    .await;
+}
+
+/// Reconciles open Spot trades for `(cred_id, symbol)` after a real-time exchange balance drop
+/// or manual SELL. Uses Exact-Qty match first (within 2%), then FIFO (oldest open trade first).
+async fn handle_external_reconcile(
+    payload: &[u8],
+    market: &DashMap<String, MarketSnap>,
+    active_trade_symbols: &DashSet<String>,
+    redis_conn: &mut redis::aio::ConnectionManager,
+) {
+    let Ok(ev) = serde_json::from_slice::<ExternalReconcileEvent>(payload) else {
+        return;
+    };
+    let sym = ev.symbol.to_uppercase();
+    if sym.is_empty() || ev.cred_id.is_empty() {
+        return;
+    }
+
+    let members: Vec<String> = redis_conn
+        .smembers(key_live_trades_by_sym(&sym))
+        .await
+        .unwrap_or_default();
+    if members.is_empty() {
+        active_trade_symbols.remove(&sym);
+        return;
+    }
+
+    let mut open_trades: Vec<(String, String, LiveTrade)> = Vec::new();
+    for m in &members {
+        let Some((bot_id, trade_id)) = m.split_once(':') else { continue };
+        let Ok(Some(raw)) = redis_conn
+            .hget::<_, _, Option<Vec<u8>>>(key_live_trades(bot_id), trade_id)
+            .await
+        else {
+            continue;
+        };
+        let Ok(t) = decode_bin::<LiveTrade>(&raw) else { continue };
+        if t.status == "OPEN" && t.cred_id == ev.cred_id && t.remaining_qty > 0.0 {
+            open_trades.push((bot_id.to_string(), trade_id.to_string(), t));
+        }
+    }
+    if open_trades.is_empty() {
+        return;
+    }
+
+    let total_bot_qty: f64 = open_trades.iter().map(|(_, _, t)| t.remaining_qty).sum();
+    // Exchange still covers all open bot positions (with 0.5% fee-dust tolerance) -> do nothing
+    if ev.exchange_total_qty >= total_bot_qty * 0.995 {
+        return;
+    }
+
+    let mkt_px = market
+        .get(&sym)
+        .map(|s| if s.bid > 0.0 { s.bid } else { s.price })
+        .filter(|p| *p > 0.0)
+        .unwrap_or(0.0);
+    let ref_px = if ev.manual_fill_price > 0.0 {
+        ev.manual_fill_price
+    } else {
+        mkt_px
+    };
+
+    let detail = if let Some(ref oid) = ev.manual_order_id {
+        if !oid.is_empty() {
+            format!("manual exchange order #{}", oid)
+        } else {
+            "external balance change".to_string()
+        }
+    } else {
+        "external balance change".to_string()
+    };
+
+    // Dust threshold: below $1.00 notional or <= 1e-8 qty
+    let is_dust = |qty: f64, px: f64| -> bool {
+        qty <= 1e-8 || (px > 0.0 && qty * px < 1.0)
+    };
+
+    // Case 1: Exchange holds dust / zero -> close ALL open trades for this cred_id + symbol
+    if is_dust(ev.exchange_total_qty, ref_px) {
+        for (bot_id, trade_id, mut trade) in open_trades {
+            let px = if ref_px > 0.0 { ref_px } else { trade.entry_price };
+            close_trade_externally(&bot_id, &trade_id, &mut trade, px, &detail, redis_conn).await;
+        }
+        return;
+    }
+
+    // Case 2: Partial shortfall across 1+ bots -> Exact-Qty match first, then FIFO (oldest first)
+    let mut shortfall = (total_bot_qty - ev.exchange_total_qty).max(0.0);
+
+    // 2a. Exact-Qty match (within 2% tolerance) if triggered by a manual SELL fill
+    if ev.manual_sold_qty > 0.0 {
+        if let Some(pos) = open_trades.iter().position(|(_, _, t)| {
+            t.remaining_qty > 0.0
+                && (t.remaining_qty - ev.manual_sold_qty).abs() / t.remaining_qty <= 0.02
+        }) {
+            let (bot_id, trade_id, mut trade) = open_trades.remove(pos);
+            let px = if ref_px > 0.0 { ref_px } else { trade.entry_price };
+            shortfall = (shortfall - trade.remaining_qty).max(0.0);
+            close_trade_externally(&bot_id, &trade_id, &mut trade, px, &detail, redis_conn).await;
+        }
+    }
+
+    // 2b. FIFO (oldest opened_at first) for any remaining shortfall
+    open_trades.sort_by_key(|(_, _, t)| t.opened_at);
+    let now_sec = chrono::Utc::now().timestamp();
+    for (bot_id, trade_id, mut trade) in open_trades {
+        if shortfall <= 1e-8 {
+            break;
+        }
+        let px = if ref_px > 0.0 { ref_px } else { trade.entry_price };
+        let after_qty = (trade.remaining_qty - shortfall).max(0.0);
+        if shortfall >= trade.remaining_qty * 0.98 || is_dust(after_qty, px) {
+            shortfall = (shortfall - trade.remaining_qty).max(0.0);
+            close_trade_externally(&bot_id, &trade_id, &mut trade, px, &detail, redis_conn).await;
+        } else {
+            let prev_qty = trade.remaining_qty;
+            trade.remaining_qty = after_qty;
+            if let Ok(nb) = encode_bin(&trade) {
+                let _: redis::RedisResult<()> = redis_conn
+                    .hset(key_live_trades(&bot_id), &trade_id, nb)
+                    .await;
+            }
+            push_db_event(
+                redis_conn,
+                serde_json::json!({
+                    "type": "TRADE_UPDATED",
+                    "trade_id": trade.trade_id,
+                    "entry_price": trade.entry_price,
+                    "qty": trade.net_qty,
+                    "remaining_qty": trade.remaining_qty,
+                    "notional_usdt": trade.notional_usdt,
+                    "fee_usdt": trade.fee_usdt,
+                    "meta": trade_exit_meta(&trade),
+                    "updated_at": now_sec
+                }),
+            )
+            .await;
+            crate::wire::emit_bot_log(
+                redis_conn,
+                &bot_id,
+                "EXIT",
+                "WARN",
+                &trade.symbol,
+                format!(
+                    "Adjusted open qty from {:.6} to {:.6} {} due to external exchange balance change",
+                    prev_qty, after_qty, trade.symbol
+                ),
+            )
+            .await;
+            shortfall = 0.0;
+        }
     }
 }
 
@@ -1687,12 +1959,26 @@ async fn check_open_trades_for_symbol(
                 continue;
             }
 
-            // Clamp sell qty to real account free base balance to prevent dust INSUFFICIENT_BALANCE
+            // Clamp sell qty to real account free base balance; if exchange balance is dust/zero, reconcile externally
             let free_base: Option<f64> = redis_conn
                 .hget(key_account_balance(&trade.cred_id), &trade.symbol)
                 .await
                 .ok()
                 .flatten();
+            if let Some(fb) = free_base {
+                if fb <= 1e-8 || (snap.price > 0.0 && fb * snap.price < 1.0) {
+                    close_trade_externally(
+                        bot_id,
+                        trade_id,
+                        &mut trade,
+                        if snap.bid > 0.0 { snap.bid } else { snap.price },
+                        "zero/dust balance on exchange at exit trigger",
+                        redis_conn,
+                    )
+                    .await;
+                    continue;
+                }
+            }
             let safe_qty = match free_base {
                 Some(fb) if fb > 0.0 => dec.sell_qty.min(fb),
                 _ => dec.sell_qty,
@@ -1992,11 +2278,30 @@ async fn handle_force_close(
         return;
     }
 
+    let cur_px = market
+        .get(&trade.symbol)
+        .map(|s| s.price)
+        .filter(|p| *p > 0.0)
+        .unwrap_or(trade.entry_price);
     let free_base: Option<f64> = redis_conn
         .hget(key_account_balance(&trade.cred_id), &trade.symbol)
         .await
         .ok()
         .flatten();
+    if let Some(fb) = free_base {
+        if fb <= 1e-8 || (cur_px > 0.0 && fb * cur_px < 1.0) {
+            close_trade_externally(
+                bot_id,
+                trade_id,
+                &mut trade,
+                cur_px,
+                "zero/dust balance on exchange at manual close",
+                redis_conn,
+            )
+            .await;
+            return;
+        }
+    }
     let safe_qty = match free_base {
         Some(fb) if fb > 0.0 => trade.remaining_qty.min(fb),
         _ => trade.remaining_qty,
@@ -2010,11 +2315,6 @@ async fn handle_force_close(
     }
 
     let now_sec = chrono::Utc::now().timestamp();
-    let cur_px = market
-        .get(&trade.symbol)
-        .map(|s| s.price)
-        .filter(|p| *p > 0.0)
-        .unwrap_or(trade.entry_price);
     let short_id = trade_id.replace('-', "");
     let exit_cid = format!("zb_{}_M", &short_id[..16]);
     let trigger_ts_ms = chrono::Utc::now().timestamp_millis();
@@ -2386,6 +2686,7 @@ pub async fn run() {
             CH_BILLING_CONFIG_UPDATED,
             CH_EXECUTION_INTENTS,
             CH_FORCE_CLOSE,
+            CH_EXTERNAL_RECONCILE,
             CH_PRICE_UPDATES,
             CH_KLINES_CLOSED,
             CH_INDEX_UPDATES,
@@ -2441,6 +2742,10 @@ pub async fn run() {
             }
             if ch == CH_FORCE_CLOSE {
                 handle_force_close(payload, &market, &mut cmd_conn).await;
+                continue;
+            }
+            if ch == CH_EXTERNAL_RECONCILE {
+                handle_external_reconcile(payload, &market, &active_trade_symbols, &mut cmd_conn).await;
                 continue;
             }
             if ch == CH_PRICE_UPDATES {
