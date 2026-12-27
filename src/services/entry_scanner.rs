@@ -338,6 +338,20 @@ async fn evaluate_armed_for_symbol(
                     .await
                     .unwrap_or(0);
                 if bal_micro <= 0 {
+                    if crate::wire::emit_insufficient_credits_log(
+                        redis_conn,
+                        &bot_id,
+                        "ENTRY",
+                        sym,
+                        "Insufficient credits — entry signal skipped. Top up credits in Billing.",
+                    )
+                    .await
+                    {
+                        warn!(
+                            "💳 [entry_scanner] Bot {} skipped {} — insufficient credits ({} micro-USD)",
+                            bot_id, sym, bal_micro
+                        );
+                    }
                     continue;
                 }
             }

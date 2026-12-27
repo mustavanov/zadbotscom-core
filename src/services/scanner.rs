@@ -1043,6 +1043,28 @@ async fn publish_signals(
                 .await
                 .unwrap_or(0);
             if bal_micro < sig_cost.max(1) {
+                if let Some(wf_routes) = routes.get(&sig.workflow_id) {
+                    for route in wf_routes {
+                        let bot_id = match route {
+                            WatcherRoute::FunnelSetup { bot_id, .. }
+                            | WatcherRoute::ExecuteBot { bot_id, .. } => bot_id,
+                        };
+                        if crate::wire::emit_insufficient_credits_log(
+                            redis_conn,
+                            bot_id,
+                            "SETUP",
+                            &sig.symbol,
+                            "Insufficient credits — setup signal skipped. Top up credits in Billing.",
+                        )
+                        .await
+                        {
+                            warn!(
+                                "💳 [scanner] Bot {} skipped {} — insufficient credits ({} micro-USD < {})",
+                                bot_id, sig.symbol, bal_micro, sig_cost.max(1)
+                            );
+                        }
+                    }
+                }
                 continue;
             }
         }

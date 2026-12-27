@@ -587,19 +587,20 @@ async fn handle_signal_intent(
             .await
             .unwrap_or(0);
         if bal_micro < entry_cost.max(1) {
-            warn!(
-                "💳 [executor] Bot {} skipped {} — insufficient Usage Credits ({} micro-USD < {})",
-                bot.bot_id, intent.symbol, bal_micro, entry_cost.max(1)
-            );
-            crate::wire::emit_bot_log(
+            if crate::wire::emit_insufficient_credits_log(
                 redis_conn,
                 &bot.bot_id,
                 "EXEC",
-                "WARN",
                 &intent.symbol,
-                "Skipped entry — insufficient Usage Credits (top up in /billing)".to_string(),
+                "Insufficient credits — trade entry skipped. Top up credits in Billing.",
             )
-            .await;
+            .await
+            {
+                warn!(
+                    "💳 [executor] Bot {} skipped {} — insufficient credits ({} micro-USD < {})",
+                    bot.bot_id, intent.symbol, bal_micro, entry_cost.max(1)
+                );
+            }
             return;
         }
     }

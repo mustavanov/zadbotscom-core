@@ -631,3 +631,33 @@ pub async fn emit_bot_log(
         xadd_json(redis_conn, STREAM_DB_EVENTS, STREAM_DB_MAXLEN, &s).await;
     }
 }
+
+/// Rate-limited (1 per 5 min per bot/stage) insufficient-credits WARN bot log.
+/// Returns `true` if a new log was emitted, `false` if suppressed by cooldown.
+pub async fn emit_insufficient_credits_log(
+    redis_conn: &mut redis::aio::ConnectionManager,
+    bot_id: &str,
+    stage: &str,
+    symbol: &str,
+    msg: impl Into<String>,
+) -> bool {
+    if bot_id.is_empty() {
+        return false;
+    }
+    let rl_key = format!("zb:ratelimit:nocredit:{}:{}", bot_id, stage);
+    let acquired: Option<String> = redis::cmd("SET")
+        .arg(&rl_key)
+        .arg("1")
+        .arg("EX")
+        .arg(300)
+        .arg("NX")
+        .query_async(redis_conn)
+        .await
+        .ok()
+        .flatten();
+    if acquired.is_none() {
+        return false;
+    }
+    emit_bot_log(redis_conn, bot_id, stage, "WARN", symbol, msg).await;
+    true
+}
