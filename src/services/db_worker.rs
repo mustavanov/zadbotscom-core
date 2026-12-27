@@ -452,6 +452,28 @@ enum DbEventEnvelope {
         ref_id: Option<String>,
         ts: i64,
     },
+    #[serde(rename = "MARKETPLACE_PURCHASE")]
+    MarketplacePurchase {
+        user_id: String,
+        listing_id: String,
+        #[serde(default)]
+        bundle_id: String,
+        #[serde(default)]
+        included_listing_ids: Vec<String>,
+        #[serde(default)]
+        creator_id: String,
+        #[serde(default)]
+        pricing_model: String,
+        #[serde(default)]
+        version: i64,
+        #[serde(default)]
+        price_usdt: f64,
+        #[serde(default)]
+        order_ref: String,
+        #[serde(default)]
+        tx_hash: String,
+        ts: i64,
+    },
 }
 
 async fn ensure_tables(pool: &PgPool) {
@@ -1365,6 +1387,120 @@ pub async fn run() {
                         }
                         Ok(DbEventEnvelope::WsUserEvent { user_id, payload }) => {
                             ws_hub.publish_to_user(&user_id, payload.to_string());
+                        }
+                        Ok(DbEventEnvelope::MarketplacePurchase {
+                            user_id,
+                            listing_id,
+                            bundle_id,
+                            included_listing_ids,
+                            creator_id,
+                            pricing_model,
+                            version,
+                            price_usdt,
+                            order_ref,
+                            tx_hash,
+                            ts,
+                        }) => {
+                            let target_ids: Vec<String> = if !included_listing_ids.is_empty() {
+                                included_listing_ids
+                            } else if !listing_id.trim().is_empty() {
+                                vec![listing_id.clone()]
+                            } else {
+                                Vec::new()
+                            };
+                            if !user_id.trim().is_empty() && !target_ids.is_empty() {
+                                let expires_at: Option<i64> = if pricing_model.eq_ignore_ascii_case("PASS_30D") {
+                                    Some(ts + 30 * 86_400)
+                                } else {
+                                    None
+                                };
+                                if let Ok(mongo_uri) = env::var("MONGODB_URI") {
+                                    if let Ok(mut opts) = mongodb::options::ClientOptions::parse(&mongo_uri).await {
+                                        let db_name = opts
+                                            .default_database
+                                            .clone()
+                                            .or_else(|| env::var("MONGODB_DB").ok())
+                                            .unwrap_or_else(|| "zadbots".to_string());
+                                        opts.app_name = Some("zb_db_worker_mkt".to_string());
+                                        if let Ok(mc) = mongodb::Client::with_options(opts) {
+                                            let mdb = mc.database(&db_name);
+                                            let passes = mdb.collection::<Document>("marketplace_passes");
+                                            let listings = mdb.collection::<Document>("marketplace_listings");
+                                            for (idx, lid) in target_ids.iter().enumerate() {
+                                                let mut set_doc = doc! {
+                                                    "userId": &user_id,
+                                                    "listingId": lid,
+                                                    "sourceBundleId": &bundle_id,
+                                                    "creatorId": &creator_id,
+                                                    "version": version.max(1),
+                                                    "pricingModel": &pricing_model,
+                                                    "status": "ACTIVE",
+                                                    "orderRef": &order_ref,
+                                                    "txHash": &tx_hash,
+                                                    "pricePaidUsdt": if idx == 0 { price_usdt } else { 0.0 },
+                                                    "updatedAt": ts,
+                                                };
+                                                if let Some(exp) = expires_at {
+                                                    set_doc.insert("expiresAt", exp);
+                                                } else {
+                                                    set_doc.insert("expiresAt", mongodb::bson::Bson::Null);
+                                                }
+                                                let _ = passes
+                                                    .update_one(
+                                                        doc! { "userId": &user_id, "listingId": lid },
+                                                        doc! {
+                                                            "$set": set_doc,
+                                                            "$setOnInsert": { "unlockedAt": ts }
+                                                        },
+                                                    )
+                                                    .upsert(true)
+                                                    .await;
+                                                let _ = listings
+                                                    .update_one(
+                                                        doc! { "listingId": lid },
+                                                        doc! { "$inc": { "unlockCount": 1, "clones": 1 } },
+                                                    )
+                                                    .await;
+                                            }
+                                            if !bundle_id.is_empty() {
+                                                let bundles = mdb.collection::<Document>("marketplace_bundles");
+                                                let _ = bundles
+                                                    .update_one(
+                                                        doc! { "bundleId": &bundle_id },
+                                                        doc! { "$inc": { "unlockCount": 1 } },
+                                                    )
+                                                    .await;
+                                            }
+                                        }
+                                    }
+                                }
+                                info!(
+                                    "🛒 [db_worker] Granted Marketplace Pass(es) {:?} (bundle={}) for user={} (${:.2}, tx={})",
+                                    target_ids, bundle_id, user_id, price_usdt, tx_hash
+                                );
+                                let buyer_ws = serde_json::json!({
+                                    "type": "MARKETPLACE_UNLOCKED",
+                                    "listingId": &listing_id,
+                                    "bundleId": &bundle_id,
+                                    "pricingModel": &pricing_model,
+                                    "expiresAt": expires_at,
+                                    "priceUsdt": price_usdt,
+                                    "txHash": &tx_hash,
+                                    "ts": ts,
+                                });
+                                ws_hub.publish_to_user(&user_id, buyer_ws.to_string());
+                                if !creator_id.is_empty() && creator_id != user_id {
+                                    let creator_ws = serde_json::json!({
+                                        "type": "MARKETPLACE_SALE",
+                                        "listingId": &listing_id,
+                                        "bundleId": &bundle_id,
+                                        "priceUsdt": price_usdt,
+                                        "txHash": &tx_hash,
+                                        "ts": ts,
+                                    });
+                                    ws_hub.publish_to_user(&creator_id, creator_ws.to_string());
+                                }
+                            }
                         }
                         Ok(DbEventEnvelope::CreatorEarning {
                             idempotency_key,

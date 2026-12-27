@@ -284,6 +284,37 @@ async fn reconcile_all(
         }
     }
 
+    // Also compile any Black-Box Marketplace Setup Watchers (`mkt:<listingId>:setup`)
+    if let Some(pool) = pg_pool {
+        if let Ok(active_set) = fetch_active_watcher_ids(pool).await {
+            for wid in active_set {
+                if !wid.starts_with("mkt:") {
+                    continue;
+                }
+                if let Some(mdoc) = load_marketplace_workflow_doc(mongo_coll, redis_conn, &wid).await {
+                    match compile_doc_to_bincode(&mdoc, schema, &watchlists) {
+                        Ok((wf_id, bytes)) => {
+                            let res: redis::RedisResult<()> = redis::cmd("HSET")
+                                .arg(KEY_WORKFLOWS_COMPILED)
+                                .arg(&wf_id)
+                                .arg(bytes)
+                                .query_async(redis_conn)
+                                .await;
+                            if res.is_ok() {
+                                live_ids.insert(wf_id);
+                                compiled_count += 1;
+                            }
+                        }
+                        Err(reason) => {
+                            warn!("⚠️ [workflow_parser] Skipping marketplace watcher '{}': {}", wid, reason);
+                            failed_count += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     prune_stale_redis_keys(redis_conn, &live_ids).await;
 
     // Also compile active Execution bots, funnel routes, and encrypted credential envelopes
@@ -296,6 +327,83 @@ async fn reconcile_all(
         .await;
 
     (compiled_count, failed_count)
+}
+
+/// Loads a frozen Black-Box Marketplace workflow snapshot (`mkt:<listingId>:<setup|entry|exec>`)
+/// from MongoDB `marketplace_listings` and returns a synthetic template document for compilation.
+async fn load_marketplace_workflow_doc(
+    mongo_coll: &mongodb::Collection<Document>,
+    redis_conn: &mut redis::aio::ConnectionManager,
+    mkt_wf_id: &str,
+) -> Option<Document> {
+    let rest = mkt_wf_id.strip_prefix("mkt:")?;
+    let (listing_id, stage) = rest.split_once(':')?;
+    if listing_id.is_empty() {
+        return None;
+    }
+    let mkt_coll = mongo_coll
+        .client()
+        .database(mongo_coll.namespace().db.as_str())
+        .collection::<Document>("marketplace_listings");
+    let doc_val = mkt_coll
+        .find_one(doc! { "listingId": listing_id })
+        .await
+        .ok()??;
+
+    let (field_name, tpl_type) = match stage {
+        "setup" => ("setupWorkflow", "SETUP"),
+        "entry" => ("entryWorkflow", "ENTRY"),
+        "exec" => ("executionWorkflow", "EXECUTION"),
+        _ => return None,
+    };
+
+    let wf_bson = doc_val
+        .get(field_name)
+        .filter(|b| !matches!(b, mongodb::bson::Bson::Null))
+        .or_else(|| doc_val.get("workflow").filter(|b| !matches!(b, mongodb::bson::Bson::Null)))?
+        .clone();
+
+    let version = doc_val
+        .get_i32("version")
+        .unwrap_or_else(|_| doc_val.get_i64("version").unwrap_or(1) as i32)
+        .max(1);
+    let owner_id = doc_val.get_str("ownerId").unwrap_or("").to_string();
+
+    // Sync Pay-As-You-Go creator fee metadata to Redis `zb:marketplace:payg` for `usage_tracker`
+    let pricing_model = doc_val.get_str("pricingModel").unwrap_or("FREE");
+    let creator_fee_cr = doc_val
+        .get_i64("creatorFeeCredits")
+        .or_else(|_| doc_val.get_i32("creatorFeeCredits").map(|v| v as i64))
+        .or_else(|_| doc_val.get_f64("creatorFeeCredits").map(|v| v.round() as i64))
+        .unwrap_or(0);
+    if pricing_model.eq_ignore_ascii_case("PAYG") && creator_fee_cr > 0 && !owner_id.is_empty() {
+        let meta_json = serde_json::json!({
+            "creator_id": &owner_id,
+            "creator_fee_micro_usd": creator_fee_cr.saturating_mul(1000),
+            "listing_id": listing_id,
+        })
+        .to_string();
+        let _: redis::RedisResult<()> = redis::cmd("HSET")
+            .arg("zb:marketplace:payg")
+            .arg(mkt_wf_id)
+            .arg(meta_json)
+            .query_async(redis_conn)
+            .await;
+    } else {
+        let _: redis::RedisResult<()> = redis::cmd("HDEL")
+            .arg("zb:marketplace:payg")
+            .arg(mkt_wf_id)
+            .query_async(redis_conn)
+            .await;
+    }
+
+    Some(doc! {
+        "templateId": mkt_wf_id,
+        "templateType": tpl_type,
+        "ownerId": owner_id,
+        "version": version,
+        "workflow": wf_bson,
+    })
 }
 
 #[derive(sqlx::FromRow)]
@@ -488,6 +596,7 @@ async fn sync_active_execution_bots(
         std::collections::HashMap::new();
     if !exec_wf_ids.is_empty() {
         let list: Vec<String> = exec_wf_ids.into_iter().collect();
+        let mkt_exec_ids: Vec<String> = list.iter().filter(|id| id.starts_with("mkt:")).cloned().collect();
         if let Ok(mut cur) = mongo_coll
             .find(doc! { "templateType": "EXECUTION", "templateId": { "$in": list } })
             .await
@@ -512,6 +621,25 @@ async fn sync_active_execution_bots(
                                 }
                                 Err(err) => {
                                     warn!("⚠️ [workflow_parser] Failed to compile execution '{}': {}", wf_id, err);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for mid in mkt_exec_ids {
+            if let Some(mdoc) = load_marketplace_workflow_doc(mongo_coll, redis_conn, &mid).await {
+                let version = mdoc.get_i32("version").map(|v| v.max(1) as u32).unwrap_or(1);
+                if let Some(wf_bson) = mdoc.get("workflow") {
+                    if let Ok(wf_json) = mongodb::bson::from_bson::<serde_json::Value>(wf_bson.clone()) {
+                        if let Ok(raw_graph) = serde_json::from_value::<RawWorkflowGraph>(wf_json) {
+                            match compile_execution_workflow(&mid, version, &raw_graph, schema) {
+                                Ok(ce) => {
+                                    compiled_execs.insert(mid, ce);
+                                }
+                                Err(err) => {
+                                    warn!("⚠️ [workflow_parser] Failed to compile marketplace execution '{}': {}", mid, err);
                                 }
                             }
                         }
@@ -615,6 +743,7 @@ async fn sync_active_execution_bots(
     let mut live_entry_wf_ids: HashSet<String> = HashSet::new();
     if !entry_wf_ids.is_empty() {
         let list: Vec<String> = entry_wf_ids.into_iter().collect();
+        let mkt_entry_ids: Vec<String> = list.iter().filter(|id| id.starts_with("mkt:")).cloned().collect();
         if let Ok(mut cur) = mongo_coll
             .find(doc! { "templateType": "ENTRY", "templateId": { "$in": list } })
             .await
@@ -635,6 +764,21 @@ async fn sync_active_execution_bots(
                     Err(reason) => {
                         let id = doc_val.get_str("templateId").unwrap_or("?");
                         warn!("⚠️ [workflow_parser] Skipping entry watcher '{}': {}", id, reason);
+                    }
+                }
+            }
+        }
+        for mid in mkt_entry_ids {
+            if let Some(mdoc) = load_marketplace_workflow_doc(mongo_coll, redis_conn, &mid).await {
+                if let Ok((wf_id, bytes)) = compile_doc_to_bincode(&mdoc, schema, &watchlists_entry) {
+                    let res: redis::RedisResult<()> = redis::cmd("HSET")
+                        .arg(KEY_WORKFLOWS_ENTRY_COMPILED)
+                        .arg(&wf_id)
+                        .arg(bytes)
+                        .query_async(redis_conn)
+                        .await;
+                    if res.is_ok() {
+                        live_entry_wf_ids.insert(wf_id);
                     }
                 }
             }
@@ -976,10 +1120,14 @@ async fn reconcile_single(
     }
 
     let watchlists = load_watchlists_map(mongo_coll).await;
-    match mongo_coll
-        .find_one(doc! { "templateId": wf_id, "templateType": { "$in": ["SETUP", "ENTRY"] } })
-        .await
-    {
+    let found_doc = if wf_id.starts_with("mkt:") {
+        Ok(load_marketplace_workflow_doc(mongo_coll, redis_conn, wf_id).await)
+    } else {
+        mongo_coll
+            .find_one(doc! { "templateId": wf_id, "templateType": { "$in": ["SETUP", "ENTRY"] } })
+            .await
+    };
+    match found_doc {
         Ok(Some(doc_val)) => match compile_doc_to_bincode(&doc_val, schema, &watchlists) {
             Ok((id, bytes)) => {
                 let _: redis::RedisResult<()> = redis::cmd("HSET")

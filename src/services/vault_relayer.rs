@@ -339,6 +339,38 @@ async fn handle_task(
                     });
                     xadd_json(conn, STREAM_USAGE_EVENTS, STREAM_USAGE_MAXLEN, &usage_ev.to_string()).await;
                 }
+            } else if fee_plan.eq_ignore_ascii_case("MARKETPLACE_STD") {
+                let listing_id = task.payload["listingId"].as_str().unwrap_or("");
+                let bundle_id = task.payload["bundleId"].as_str().unwrap_or("");
+                let included_listing_ids: Vec<String> = task.payload["includedListingIds"]
+                    .as_array()
+                    .map(|arr| arr.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
+                    .unwrap_or_default();
+                let creator_id = task.payload["creatorId"].as_str().unwrap_or("");
+                let pricing_model = task.payload["pricingModel"].as_str().unwrap_or("OTP");
+                let version = task.payload["version"].as_i64().unwrap_or(1);
+                if !user_id.is_empty() && (!listing_id.is_empty() || !included_listing_ids.is_empty()) {
+                    // Invalidate creator's balance cache so their 70% payout reflects immediately in Billing
+                    let _: redis::RedisResult<()> = redis::cmd("DEL")
+                        .arg(format!("balance:cache:{}:{}", cfg.chain_id, recipient.to_lowercase()))
+                        .query_async(conn)
+                        .await;
+                    let mkt_ev = serde_json::json!({
+                        "type": "MARKETPLACE_PURCHASE",
+                        "user_id": user_id,
+                        "listing_id": listing_id,
+                        "bundle_id": bundle_id,
+                        "included_listing_ids": included_listing_ids,
+                        "creator_id": creator_id,
+                        "pricing_model": pricing_model,
+                        "version": version,
+                        "price_usdt": amount,
+                        "order_ref": order_ref,
+                        "tx_hash": &tx,
+                        "ts": now_sec
+                    });
+                    xadd_json(conn, STREAM_DB_EVENTS, STREAM_DB_MAXLEN, &mkt_ev.to_string()).await;
+                }
             }
             tx
         }

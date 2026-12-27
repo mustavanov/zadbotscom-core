@@ -135,6 +135,37 @@ fn clamp_creator_fee(raw_micro: i64, cfg: &BillingConfig) -> i64 {
     raw_micro.clamp(0, cap)
 }
 
+async fn resolve_payg_creator_meta(
+    conn: &mut redis::aio::ConnectionManager,
+    workflow_id: &str,
+    existing_creator: Option<String>,
+    existing_fee: i64,
+) -> (Option<String>, i64) {
+    if existing_fee > 0 && existing_creator.is_some() {
+        return (existing_creator, existing_fee);
+    }
+    if !workflow_id.starts_with("mkt:") {
+        return (existing_creator, existing_fee);
+    }
+    let raw: Option<String> = redis::cmd("HGET")
+        .arg("zb:marketplace:payg")
+        .arg(workflow_id)
+        .query_async(conn)
+        .await
+        .ok()
+        .flatten();
+    if let Some(s) = raw {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&s) {
+            let cid = v["creator_id"].as_str().map(|x| x.to_string());
+            let fee = v["creator_fee_micro_usd"].as_i64().unwrap_or(0);
+            if cid.is_some() && fee > 0 {
+                return (cid, fee);
+            }
+        }
+    }
+    (existing_creator, existing_fee)
+}
+
 async fn process_usage_event(
     raw: &str,
     conn: &mut redis::aio::ConnectionManager,
@@ -188,8 +219,11 @@ async fn process_usage_event(
                 signal_id,
                 ts,
             } => {
+                let (resolved_creator, resolved_fee) =
+                    resolve_payg_creator_meta(conn, &workflow_id, creator_id, creator_fee_micro_usd).await;
                 let plat = cfg.signal_cost_micro_usd.max(0);
-                let cfee = clamp_creator_fee(creator_fee_micro_usd, cfg);
+                let is_self_run = resolved_creator.as_deref() == Some(user_id.as_str());
+                let cfee = if is_self_run { 0 } else { clamp_creator_fee(resolved_fee, cfg) };
                 let total_debit = -(plat + cfee);
                 let m = serde_json::json!({
                     "symbol": symbol,
@@ -203,7 +237,7 @@ async fn process_usage_event(
                     user_id,
                     "WATCHER_SIGNAL".to_string(),
                     total_debit,
-                    creator_id,
+                    resolved_creator,
                     cfee,
                     Some(workflow_id),
                     m,
@@ -220,8 +254,11 @@ async fn process_usage_event(
                 symbol,
                 ts,
             } => {
+                let (resolved_creator, resolved_fee) =
+                    resolve_payg_creator_meta(conn, &workflow_id, creator_id, creator_fee_micro_usd).await;
                 let plat = cfg.entry_signal_cost_micro_usd.max(0);
-                let cfee = clamp_creator_fee(creator_fee_micro_usd, cfg);
+                let is_self_run = resolved_creator.as_deref() == Some(user_id.as_str());
+                let cfee = if is_self_run { 0 } else { clamp_creator_fee(resolved_fee, cfg) };
                 let total_debit = -(plat + cfee);
                 let m = serde_json::json!({
                     "symbol": symbol,
@@ -235,7 +272,7 @@ async fn process_usage_event(
                     user_id,
                     "ENTRY_SIGNAL".to_string(),
                     total_debit,
-                    creator_id,
+                    resolved_creator,
                     cfee,
                     Some(bot_id),
                     m,
