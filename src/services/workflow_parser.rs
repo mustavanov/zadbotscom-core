@@ -479,6 +479,87 @@ async fn sync_active_execution_bots(
         })
         .collect();
 
+    // Zero-Trust Marketplace Pass Enforcement (with Zero-Harm Expiry):
+    // Verify every `mkt:<listingId>:*` referenced by an active bot against MongoDB `marketplace_passes`
+    // (or listing ownership). Bots with expired/revoked passes are blocked from opening NEW trades
+    // (excluded from `routes` & `entry_bindings`) while existing open positions keep Execution SL/TP protection.
+    let mut mkt_listing_ids: HashSet<String> = HashSet::new();
+    let mut mkt_user_ids: HashSet<String> = HashSet::new();
+    for b in &bots {
+        for wf_opt in [
+            b.setup_workflow_id.as_deref(),
+            b.entry_workflow_id.as_deref(),
+            b.execution_workflow_id.as_deref(),
+        ] {
+            if let Some(lid) = wf_opt
+                .and_then(|s| s.trim().strip_prefix("mkt:"))
+                .and_then(|rest| rest.split_once(':'))
+                .map(|(lid, _)| lid.trim())
+                .filter(|lid| !lid.is_empty())
+            {
+                mkt_listing_ids.insert(lid.to_string());
+                mkt_user_ids.insert(b.user_id.clone());
+            }
+        }
+    }
+
+    let mut valid_mkt_access: HashSet<(String, String)> = HashSet::new();
+    if !mkt_listing_ids.is_empty() {
+        let now_sec = chrono::Utc::now().timestamp();
+        let lid_vec: Vec<String> = mkt_listing_ids.iter().cloned().collect();
+        let uid_vec: Vec<String> = mkt_user_ids.iter().cloned().collect();
+
+        // 1. Listing owners always retain access to their own published listings
+        let listings_coll = mongo_coll.namespace().db.clone();
+        let db = mongo_coll.client().database(&listings_coll);
+        if let Ok(mut cur) = db
+            .collection::<Document>("marketplace_listings")
+            .find(doc! { "listingId": { "$in": &lid_vec } })
+            .await
+        {
+            while let Some(Ok(d)) = cur.next().await {
+                if let (Ok(lid), Ok(oid)) = (d.get_str("listingId"), d.get_str("ownerId")) {
+                    valid_mkt_access.insert((oid.to_string(), lid.to_string()));
+                }
+            }
+        }
+
+        // 2. Active, non-expired buyer passes in `marketplace_passes`
+        if let Ok(mut cur) = db
+            .collection::<Document>("marketplace_passes")
+            .find(doc! {
+                "userId": { "$in": &uid_vec },
+                "listingId": { "$in": &lid_vec },
+                "status": "ACTIVE",
+            })
+            .await
+        {
+            while let Some(Ok(d)) = cur.next().await {
+                let uid = match d.get_str("userId") {
+                    Ok(s) => s.to_string(),
+                    Err(_) => continue,
+                };
+                let lid = match d.get_str("listingId") {
+                    Ok(s) => s.to_string(),
+                    Err(_) => continue,
+                };
+                let exp_opt = d
+                    .get_i64("expiresAt")
+                    .ok()
+                    .or_else(|| d.get_i32("expiresAt").ok().map(|v| v as i64))
+                    .or_else(|| d.get_f64("expiresAt").ok().map(|v| v as i64));
+                let not_expired = match exp_opt {
+                    None => true,
+                    Some(exp) if exp <= 0 => true,
+                    Some(exp) => exp > now_sec,
+                };
+                if not_expired {
+                    valid_mkt_access.insert((uid, lid));
+                }
+            }
+        }
+    }
+
     // 1. Build pre-compiled funnel routing table (`watcher_wf_id -> Vec<WatcherRoute>`)
     //    and dedicated `entry_scanner` bindings (`zb:bots:entry`).
     let default_setup_ttl_secs: i64 = env::var("ENTRY_SETUP_TTL_SECS")
@@ -505,6 +586,29 @@ async fn sync_active_execution_bots(
         }
         if let Some(ewf) = exec {
             exec_wf_ids.insert(ewf.to_string());
+        }
+
+        // Check marketplace pass entitlements for all `mkt:` workflows attached to this bot
+        let mut mkt_unauthorized = false;
+        for wf_opt in [setup, entry, exec] {
+            if let Some(lid) = wf_opt
+                .and_then(|s| s.strip_prefix("mkt:"))
+                .and_then(|rest| rest.split_once(':'))
+                .map(|(lid, _)| lid.trim())
+                .filter(|lid| !lid.is_empty())
+            {
+                if !valid_mkt_access.contains(&(b.user_id.clone(), lid.to_string())) {
+                    warn!(
+                        "🔒 [workflow_parser] Bot {} (user {}) blocked from opening new trades — Marketplace pass for '{}' is missing or expired",
+                        bot_id, b.user_id, lid
+                    );
+                    mkt_unauthorized = true;
+                    break;
+                }
+            }
+        }
+        if mkt_unauthorized {
+            continue;
         }
 
         match (setup, entry, exec) {
