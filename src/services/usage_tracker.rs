@@ -18,9 +18,9 @@ const GROUP_USAGE_TRACKER: &str = "usage_trackers";
 /// Strict Fail-Closed Admin Config:
 /// - ZERO hardcoded fee defaults or thresholds; all rates & caps come from Redis `zb:billing:config`.
 /// - Platform ONLY charges `% of trade size` on execution (`exec_fee_bps`).
-/// - Creators NEVER charge `%` — creators only charge fixed Pay-As-You-Go credits per run
-///   (strictly capped at `cfg.max_creator_fee_per_run_micro_usd`), routed into the separate
-///   `creator_earnings` ledger (never mixed into non-withdrawable Usage Credits).
+/// - Builders NEVER charge `%` — builders only charge fixed Pay-As-You-Go credits per run
+///   (strictly capped at `cfg.max_builder_fee_per_run_micro_usd`), routed into the separate
+///   `builder_earnings` ledger (never mixed into non-withdrawable Usage Credits).
 #[derive(Debug, Deserialize)]
 #[serde(tag = "kind")]
 enum UsageEvent {
@@ -29,9 +29,9 @@ enum UsageEvent {
         idempotency_key: String,
         user_id: String,
         #[serde(default)]
-        creator_id: Option<String>,
+        builder_id: Option<String>,
         #[serde(default)]
-        creator_fee_micro_usd: i64,
+        builder_fee_micro_usd: i64,
         workflow_id: String,
         symbol: String,
         #[serde(default)]
@@ -45,9 +45,9 @@ enum UsageEvent {
         idempotency_key: String,
         user_id: String,
         #[serde(default)]
-        creator_id: Option<String>,
+        builder_id: Option<String>,
         #[serde(default)]
-        creator_fee_micro_usd: i64,
+        builder_fee_micro_usd: i64,
         bot_id: String,
         workflow_id: String,
         symbol: String,
@@ -58,9 +58,9 @@ enum UsageEvent {
         idempotency_key: String,
         user_id: String,
         #[serde(default)]
-        creator_id: Option<String>,
+        builder_id: Option<String>,
         #[serde(default)]
-        creator_fee_micro_usd: i64,
+        builder_fee_micro_usd: i64,
         bot_id: String,
         trade_id: String,
         symbol: String,
@@ -127,25 +127,25 @@ async fn apply_credit_and_forward(
     xadd_json(conn, STREAM_DB_EVENTS, STREAM_DB_MAXLEN, &db_ev.to_string()).await;
 }
 
-fn clamp_creator_fee(raw_micro: i64, cfg: &BillingConfig) -> i64 {
-    let cap = cfg.max_creator_fee_per_run_micro_usd.max(0);
+fn clamp_builder_fee(raw_micro: i64, cfg: &BillingConfig) -> i64 {
+    let cap = cfg.max_builder_fee_per_run_micro_usd.max(0);
     if cap <= 0 {
         return 0;
     }
     raw_micro.clamp(0, cap)
 }
 
-async fn resolve_payg_creator_meta(
+async fn resolve_payg_builder_meta(
     conn: &mut redis::aio::ConnectionManager,
     workflow_id: &str,
-    existing_creator: Option<String>,
+    existing_builder: Option<String>,
     existing_fee: i64,
 ) -> (Option<String>, i64) {
-    if existing_fee > 0 && existing_creator.is_some() {
-        return (existing_creator, existing_fee);
+    if existing_fee > 0 && existing_builder.is_some() {
+        return (existing_builder, existing_fee);
     }
     if !workflow_id.starts_with("mkt:") {
-        return (existing_creator, existing_fee);
+        return (existing_builder, existing_fee);
     }
     let raw: Option<String> = redis::cmd("HGET")
         .arg("zb:marketplace:payg")
@@ -156,14 +156,14 @@ async fn resolve_payg_creator_meta(
         .flatten();
     if let Some(s) = raw {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&s) {
-            let cid = v["creator_id"].as_str().map(|x| x.to_string());
-            let fee = v["creator_fee_micro_usd"].as_i64().unwrap_or(0);
+            let cid = v["builder_id"].as_str().map(|x| x.to_string());
+            let fee = v["builder_fee_micro_usd"].as_i64().unwrap_or(0);
             if cid.is_some() && fee > 0 {
                 return (cid, fee);
             }
         }
     }
-    (existing_creator, existing_fee)
+    (existing_builder, existing_fee)
 }
 
 async fn process_usage_event(
@@ -206,38 +206,38 @@ async fn process_usage_event(
         return;
     };
 
-    let (idem_key, user_id, event_type, delta_micro, creator_id, creator_fee_micro, ref_id, meta, ts) =
+    let (idem_key, user_id, event_type, delta_micro, builder_id, builder_fee_micro, ref_id, meta, ts) =
         match ev {
             UsageEvent::WatcherSignal {
                 idempotency_key,
                 user_id,
-                creator_id,
-                creator_fee_micro_usd,
+                builder_id,
+                builder_fee_micro_usd,
                 workflow_id,
                 symbol,
                 side,
                 signal_id,
                 ts,
             } => {
-                let (resolved_creator, resolved_fee) =
-                    resolve_payg_creator_meta(conn, &workflow_id, creator_id, creator_fee_micro_usd).await;
+                let (resolved_builder, resolved_fee) =
+                    resolve_payg_builder_meta(conn, &workflow_id, builder_id, builder_fee_micro_usd).await;
                 let plat = cfg.signal_cost_micro_usd.max(0);
-                let is_self_run = resolved_creator.as_deref() == Some(user_id.as_str());
-                let cfee = if is_self_run { 0 } else { clamp_creator_fee(resolved_fee, cfg) };
+                let is_self_run = resolved_builder.as_deref() == Some(user_id.as_str());
+                let cfee = if is_self_run { 0 } else { clamp_builder_fee(resolved_fee, cfg) };
                 let total_debit = -(plat + cfee);
                 let m = serde_json::json!({
                     "symbol": symbol,
                     "side": side,
                     "signalId": signal_id,
                     "platformMicroUsd": plat,
-                    "creatorFeeMicroUsd": cfee
+                    "builderFeeMicroUsd": cfee
                 });
                 (
                     idempotency_key,
                     user_id,
                     "WATCHER_SIGNAL".to_string(),
                     total_debit,
-                    resolved_creator,
+                    resolved_builder,
                     cfee,
                     Some(workflow_id),
                     m,
@@ -247,32 +247,32 @@ async fn process_usage_event(
             UsageEvent::EntrySignal {
                 idempotency_key,
                 user_id,
-                creator_id,
-                creator_fee_micro_usd,
+                builder_id,
+                builder_fee_micro_usd,
                 bot_id,
                 workflow_id,
                 symbol,
                 ts,
             } => {
-                let (resolved_creator, resolved_fee) =
-                    resolve_payg_creator_meta(conn, &workflow_id, creator_id, creator_fee_micro_usd).await;
+                let (resolved_builder, resolved_fee) =
+                    resolve_payg_builder_meta(conn, &workflow_id, builder_id, builder_fee_micro_usd).await;
                 let plat = cfg.entry_signal_cost_micro_usd.max(0);
-                let is_self_run = resolved_creator.as_deref() == Some(user_id.as_str());
-                let cfee = if is_self_run { 0 } else { clamp_creator_fee(resolved_fee, cfg) };
+                let is_self_run = resolved_builder.as_deref() == Some(user_id.as_str());
+                let cfee = if is_self_run { 0 } else { clamp_builder_fee(resolved_fee, cfg) };
                 let total_debit = -(plat + cfee);
                 let m = serde_json::json!({
                     "symbol": symbol,
                     "botId": bot_id,
                     "workflowId": workflow_id,
                     "platformMicroUsd": plat,
-                    "creatorFeeMicroUsd": cfee
+                    "builderFeeMicroUsd": cfee
                 });
                 (
                     idempotency_key,
                     user_id,
                     "ENTRY_SIGNAL".to_string(),
                     total_debit,
-                    resolved_creator,
+                    resolved_builder,
                     cfee,
                     Some(bot_id),
                     m,
@@ -282,18 +282,18 @@ async fn process_usage_event(
             UsageEvent::TradeEntryFilled {
                 idempotency_key,
                 user_id,
-                creator_id,
-                creator_fee_micro_usd,
+                builder_id,
+                builder_fee_micro_usd,
                 bot_id,
                 trade_id,
                 symbol,
                 notional_usdt,
                 ts,
             } => {
-                // Only ZADBOTS charges tiered % of trade size (uncapped); creators charge fixed credits per run
+                // Only ZADBOTS charges tiered % of trade size (uncapped); builders charge fixed credits per run
                 let exec_pct = cfg.resolve_exec_fee_pct(notional_usdt);
                 let plat = cfg.estimate_exec_cost_micro_usd(notional_usdt);
-                let cfee = clamp_creator_fee(creator_fee_micro_usd, cfg);
+                let cfee = clamp_builder_fee(builder_fee_micro_usd, cfg);
                 let total_debit = -(plat + cfee);
                 let m = serde_json::json!({
                     "tradeId": trade_id,
@@ -301,14 +301,14 @@ async fn process_usage_event(
                     "notionalUsdt": notional_usdt,
                     "execFeePct": exec_pct,
                     "platformMicroUsd": plat,
-                    "creatorFeeMicroUsd": cfee
+                    "builderFeeMicroUsd": cfee
                 });
                 (
                     idempotency_key,
                     user_id,
                     "EXECUTION_TRADE".to_string(),
                     total_debit,
-                    creator_id,
+                    builder_id,
                     cfee,
                     Some(bot_id),
                     m,
@@ -334,24 +334,24 @@ async fn process_usage_event(
     )
     .await;
 
-    // Route Pay-As-You-Go creator earnings into the SEPARATE `creator_earnings` ledger in Postgres
+    // Route Pay-As-You-Go builder earnings into the SEPARATE `builder_earnings` ledger in Postgres
     // (never mixed into non-withdrawable Usage Credits).
-    let share_bps = cfg.creator_share_bps.clamp(0, 10_000);
-    if creator_fee_micro > 0 && share_bps > 0 {
-        if let Some(cid) = creator_id
+    let share_bps = cfg.builder_share_bps.clamp(0, 10_000);
+    if builder_fee_micro > 0 && share_bps > 0 {
+        if let Some(cid) = builder_id
             .as_deref()
             .filter(|c| !c.trim().is_empty() && *c != user_id)
         {
-            let creator_net = (creator_fee_micro * share_bps) / 10_000;
-            if creator_net > 0 {
+            let builder_net = (builder_fee_micro * share_bps) / 10_000;
+            if builder_net > 0 {
                 let earning_ev = serde_json::json!({
-                    "type": "CREATOR_EARNING",
-                    "idempotency_key": format!("creator_earn:{}", idem_key),
-                    "creator_id": cid,
+                    "type": "BUILDER_EARNING",
+                    "idempotency_key": format!("builder_earn:{}", idem_key),
+                    "builder_id": cid,
                     "buyer_user_id": &user_id,
                     "source_event": &event_type,
-                    "gross_micro_usd": creator_fee_micro,
-                    "net_micro_usd": creator_net,
+                    "gross_micro_usd": builder_fee_micro,
+                    "net_micro_usd": builder_net,
                     "share_bps": share_bps,
                     "ref_id": ref_id.as_deref(),
                     "ts": ts
@@ -375,12 +375,12 @@ pub async fn run() {
     {
         if let Some(c) = live_cfg.read().await.as_ref() {
             info!(
-                "💳 [ZADBOLT usage_tracker] Ready | setup_sig={}u$ | entry_sig={}u$ | exec_tiers={} | creator_cap={}u$ ({} bps) | enforce={}",
+                "💳 [ZADBOLT usage_tracker] Ready | setup_sig={}u$ | entry_sig={}u$ | exec_tiers={} | builder_cap={}u$ ({} bps) | enforce={}",
                 c.signal_cost_micro_usd,
                 c.entry_signal_cost_micro_usd,
                 c.exec_fee_tiers.len(),
-                c.max_creator_fee_per_run_micro_usd,
-                c.creator_share_bps,
+                c.max_builder_fee_per_run_micro_usd,
+                c.builder_share_bps,
                 c.enforce_credits
             );
         } else {

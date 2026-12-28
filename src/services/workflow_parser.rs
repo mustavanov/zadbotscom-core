@@ -369,17 +369,17 @@ async fn load_marketplace_workflow_doc(
         .max(1);
     let owner_id = doc_val.get_str("ownerId").unwrap_or("").to_string();
 
-    // Sync Pay-As-You-Go creator fee metadata to Redis `zb:marketplace:payg` for `usage_tracker`
+    // Sync Pay-As-You-Go builder fee metadata to Redis `zb:marketplace:payg` for `usage_tracker`
     let pricing_model = doc_val.get_str("pricingModel").unwrap_or("FREE");
-    let creator_fee_cr = doc_val
-        .get_i64("creatorFeeCredits")
-        .or_else(|_| doc_val.get_i32("creatorFeeCredits").map(|v| v as i64))
-        .or_else(|_| doc_val.get_f64("creatorFeeCredits").map(|v| v.round() as i64))
+    let builder_fee_cr = doc_val
+        .get_i64("builderFeeCredits")
+        .or_else(|_| doc_val.get_i32("builderFeeCredits").map(|v| v as i64))
+        .or_else(|_| doc_val.get_f64("builderFeeCredits").map(|v| v.round() as i64))
         .unwrap_or(0);
-    if pricing_model.eq_ignore_ascii_case("PAYG") && creator_fee_cr > 0 && !owner_id.is_empty() {
+    if pricing_model.eq_ignore_ascii_case("PAYG") && builder_fee_cr > 0 && !owner_id.is_empty() {
         let meta_json = serde_json::json!({
-            "creator_id": &owner_id,
-            "creator_fee_micro_usd": creator_fee_cr.saturating_mul(1000),
+            "builder_id": &owner_id,
+            "builder_fee_micro_usd": builder_fee_cr.saturating_mul(1000),
             "listing_id": listing_id,
         })
         .to_string();

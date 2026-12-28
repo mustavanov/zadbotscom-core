@@ -92,11 +92,11 @@ pub struct BillingConfig {
     #[serde(default)]
     pub smart_setup_cost_micro_usd: i64,
     #[serde(default)]
-    pub max_creator_fee_per_run_micro_usd: i64,
+    pub max_builder_fee_per_run_micro_usd: i64,
     #[serde(default)]
-    pub creator_share_bps: i64,
+    pub builder_share_bps: i64,
     #[serde(default)]
-    pub min_creator_payout_micro_usd: i64,
+    pub min_builder_payout_micro_usd: i64,
     pub enforce_credits: bool,
 }
 

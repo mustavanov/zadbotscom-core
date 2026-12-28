@@ -439,10 +439,10 @@ enum DbEventEnvelope {
         user_id: String,
         payload: serde_json::Value,
     },
-    #[serde(rename = "CREATOR_EARNING")]
-    CreatorEarning {
+    #[serde(rename = "BUILDER_EARNING")]
+    BuilderEarning {
         idempotency_key: String,
-        creator_id: String,
+        builder_id: String,
         buyer_user_id: String,
         source_event: String,
         gross_micro_usd: i64,
@@ -461,7 +461,7 @@ enum DbEventEnvelope {
         #[serde(default)]
         included_listing_ids: Vec<String>,
         #[serde(default)]
-        creator_id: String,
+        builder_id: String,
         #[serde(default)]
         pricing_model: String,
         #[serde(default)]
@@ -584,8 +584,8 @@ async fn ensure_tables(pool: &PgPool) {
         )
         "#,
         r#"
-        CREATE TABLE IF NOT EXISTS creator_earnings (
-            creator_id TEXT PRIMARY KEY,
+        CREATE TABLE IF NOT EXISTS builder_earnings (
+            builder_id TEXT PRIMARY KEY,
             available_micro_usd BIGINT NOT NULL DEFAULT 0,
             lifetime_micro_usd BIGINT NOT NULL DEFAULT 0,
             claimed_micro_usd BIGINT NOT NULL DEFAULT 0,
@@ -593,10 +593,10 @@ async fn ensure_tables(pool: &PgPool) {
         )
         "#,
         r#"
-        CREATE TABLE IF NOT EXISTS creator_earnings_ledger (
+        CREATE TABLE IF NOT EXISTS builder_earnings_ledger (
             id UUID PRIMARY KEY,
             idempotency_key TEXT NOT NULL UNIQUE,
-            creator_id TEXT NOT NULL,
+            builder_id TEXT NOT NULL,
             buyer_user_id TEXT NOT NULL,
             source_event TEXT NOT NULL,
             gross_micro_usd BIGINT NOT NULL,
@@ -606,7 +606,7 @@ async fn ensure_tables(pool: &PgPool) {
             created_at BIGINT NOT NULL
         )
         "#,
-        "CREATE INDEX IF NOT EXISTS idx_creator_earnings_ledger_creator ON creator_earnings_ledger (creator_id, created_at DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_builder_earnings_ledger_builder ON builder_earnings_ledger (builder_id, created_at DESC)",
     ];
     for sql in stmts {
         if let Err(e) = sqlx::query(sql).execute(pool).await {
@@ -1393,7 +1393,7 @@ pub async fn run() {
                             listing_id,
                             bundle_id,
                             included_listing_ids,
-                            creator_id,
+                            builder_id,
                             pricing_model,
                             version,
                             price_usdt,
@@ -1431,7 +1431,7 @@ pub async fn run() {
                                                     "userId": &user_id,
                                                     "listingId": lid,
                                                     "sourceBundleId": &bundle_id,
-                                                    "creatorId": &creator_id,
+                                                    "builderId": &builder_id,
                                                     "version": version.max(1),
                                                     "pricingModel": &pricing_model,
                                                     "status": "ACTIVE",
@@ -1489,8 +1489,8 @@ pub async fn run() {
                                     "ts": ts,
                                 });
                                 ws_hub.publish_to_user(&user_id, buyer_ws.to_string());
-                                if !creator_id.is_empty() && creator_id != user_id {
-                                    let creator_ws = serde_json::json!({
+                                if !builder_id.is_empty() && builder_id != user_id {
+                                    let builder_ws = serde_json::json!({
                                         "type": "MARKETPLACE_SALE",
                                         "listingId": &listing_id,
                                         "bundleId": &bundle_id,
@@ -1498,13 +1498,13 @@ pub async fn run() {
                                         "txHash": &tx_hash,
                                         "ts": ts,
                                     });
-                                    ws_hub.publish_to_user(&creator_id, creator_ws.to_string());
+                                    ws_hub.publish_to_user(&builder_id, builder_ws.to_string());
                                 }
                             }
                         }
-                        Ok(DbEventEnvelope::CreatorEarning {
+                        Ok(DbEventEnvelope::BuilderEarning {
                             idempotency_key,
-                            creator_id,
+                            builder_id,
                             buyer_user_id,
                             source_event,
                             gross_micro_usd,
@@ -1513,10 +1513,10 @@ pub async fn run() {
                             ref_id,
                             ts,
                         }) => {
-                            if net_micro_usd > 0 && !creator_id.trim().is_empty() {
+                            if net_micro_usd > 0 && !builder_id.trim().is_empty() {
                                 if let Ok(mut tx) = pool.begin().await {
                                     let dup: Option<(Uuid,)> = sqlx::query_as(
-                                        "SELECT id FROM creator_earnings_ledger WHERE idempotency_key = $1",
+                                        "SELECT id FROM builder_earnings_ledger WHERE idempotency_key = $1",
                                     )
                                     .bind(&idempotency_key)
                                     .fetch_optional(&mut *tx)
@@ -1525,19 +1525,19 @@ pub async fn run() {
                                     .flatten();
                                     if dup.is_none() {
                                         let _ = sqlx::query(
-                                            "INSERT INTO creator_earnings (creator_id, available_micro_usd, lifetime_micro_usd, claimed_micro_usd, updated_at) VALUES ($1, $2, $2, 0, $3) ON CONFLICT (creator_id) DO UPDATE SET available_micro_usd = creator_earnings.available_micro_usd + EXCLUDED.available_micro_usd, lifetime_micro_usd = creator_earnings.lifetime_micro_usd + EXCLUDED.lifetime_micro_usd, updated_at = EXCLUDED.updated_at",
+                                            "INSERT INTO builder_earnings (builder_id, available_micro_usd, lifetime_micro_usd, claimed_micro_usd, updated_at) VALUES ($1, $2, $2, 0, $3) ON CONFLICT (builder_id) DO UPDATE SET available_micro_usd = builder_earnings.available_micro_usd + EXCLUDED.available_micro_usd, lifetime_micro_usd = builder_earnings.lifetime_micro_usd + EXCLUDED.lifetime_micro_usd, updated_at = EXCLUDED.updated_at",
                                         )
-                                        .bind(&creator_id)
+                                        .bind(&builder_id)
                                         .bind(net_micro_usd)
                                         .bind(ts)
                                         .execute(&mut *tx)
                                         .await;
                                         let _ = sqlx::query(
-                                            "INSERT INTO creator_earnings_ledger (id, idempotency_key, creator_id, buyer_user_id, source_event, gross_micro_usd, net_micro_usd, share_bps, ref_id, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+                                            "INSERT INTO builder_earnings_ledger (id, idempotency_key, builder_id, buyer_user_id, source_event, gross_micro_usd, net_micro_usd, share_bps, ref_id, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
                                         )
                                         .bind(Uuid::new_v4())
                                         .bind(&idempotency_key)
-                                        .bind(&creator_id)
+                                        .bind(&builder_id)
                                         .bind(&buyer_user_id)
                                         .bind(&source_event)
                                         .bind(gross_micro_usd)

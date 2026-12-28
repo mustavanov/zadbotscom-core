@@ -346,11 +346,11 @@ async fn handle_task(
                     .as_array()
                     .map(|arr| arr.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
                     .unwrap_or_default();
-                let creator_id = task.payload["creatorId"].as_str().unwrap_or("");
+                let builder_id = task.payload["builderId"].as_str().unwrap_or("");
                 let pricing_model = task.payload["pricingModel"].as_str().unwrap_or("OTP");
                 let version = task.payload["version"].as_i64().unwrap_or(1);
                 if !user_id.is_empty() && (!listing_id.is_empty() || !included_listing_ids.is_empty()) {
-                    // Invalidate creator's balance cache so their 70% payout reflects immediately in Billing
+                    // Invalidate builder's balance cache so their 70% payout reflects immediately in Billing
                     let _: redis::RedisResult<()> = redis::cmd("DEL")
                         .arg(format!("balance:cache:{}:{}", cfg.chain_id, recipient.to_lowercase()))
                         .query_async(conn)
@@ -361,7 +361,7 @@ async fn handle_task(
                         "listing_id": listing_id,
                         "bundle_id": bundle_id,
                         "included_listing_ids": included_listing_ids,
-                        "creator_id": creator_id,
+                        "builder_id": builder_id,
                         "pricing_model": pricing_model,
                         "version": version,
                         "price_usdt": amount,
