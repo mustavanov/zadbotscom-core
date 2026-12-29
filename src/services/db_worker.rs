@@ -1877,12 +1877,13 @@ pub async fn run() {
                             closed_at,
                         }) => {
                             if let Ok(tid) = Uuid::parse_str(&trade_id) {
+                                // Never keep unexecuted zero-qty FAILED trade rows in Postgres;
+                                // remove the transient PENDING row (cascades rejected orders) —
+                                // the rejection reason is already recorded in Bot Logs & live toast.
                                 let _ = sqlx::query(
-                                    "UPDATE trades SET status='FAILED', exit_reason=$2, closed_at=$3 WHERE id=$1",
+                                    "DELETE FROM trades WHERE id=$1 AND status='PENDING' AND qty=0",
                                 )
                                 .bind(tid)
-                                .bind(&reason)
-                                .bind(closed_at)
                                 .execute(pool)
                                 .await;
                                 if let Some((uid, bid, sym)) = trade_ctx.remove(&trade_id) {

@@ -91,6 +91,10 @@ async fn run_binance_user_stream(
                 continue;
             }
         };
+        if env_obj.exchange.eq_ignore_ascii_case("demo") {
+            info!("ℹ️ [account_watcher] Skipping virtual DEMO cred '{}'", cred_id);
+            return;
+        }
         let cred = match decrypt_credential_envelope(&env_obj) {
             Ok(c) => c,
             Err(e) => {
@@ -531,6 +535,9 @@ async fn load_active_cred_ids(redis_conn: &mut redis::aio::ConnectionManager) ->
     if let Ok(map) = raw_map {
         for (_, bytes) in map {
             if let Ok(bundle) = decode_bin::<CompiledBotExec>(&bytes) {
+                if bundle.exchange.eq_ignore_ascii_case("demo") {
+                    continue;
+                }
                 if let Some(cid) = bundle.cred_id {
                     if !cid.trim().is_empty() {
                         out.insert(cid);

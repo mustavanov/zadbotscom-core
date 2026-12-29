@@ -204,6 +204,208 @@ async fn publish_sync_reject(
     }
 }
 
+async fn execute_demo_order(
+    redis_conn: &mut redis::aio::ConnectionManager,
+    cred_id: &str,
+    user_id: &str,
+    symbol: &str,
+    side: &str,
+    client_order_id: &str,
+    qty: Option<f64>,
+    quote_qty: Option<f64>,
+    limit_price: Option<f64>,
+) {
+    let pair = format!("{}USDT", symbol.to_uppercase().trim_end_matches("USDT"));
+    let base_asset = pair.trim_end_matches("USDT").to_string();
+
+    // 1. Resolve live Binance price from Redis
+    let tick: Option<PriceTick> = redis_conn
+        .get::<_, Option<Vec<u8>>>(key_price("binance", &pair))
+        .await
+        .ok()
+        .flatten()
+        .and_then(|b| decode_bin::<PriceTick>(&b).ok());
+
+    let raw_price = if side.eq_ignore_ascii_case("BUY") {
+        tick.as_ref()
+            .map(|t| if t.ask > 0.0 { t.ask } else { t.bid })
+            .or(limit_price)
+            .unwrap_or(0.0)
+    } else {
+        tick.as_ref()
+            .map(|t| if t.bid > 0.0 { t.bid } else { t.ask })
+            .or(limit_price)
+            .unwrap_or(0.0)
+    };
+
+    if !raw_price.is_finite() || raw_price <= 0.0 {
+        publish_sync_reject(
+            redis_conn,
+            cred_id,
+            "demo",
+            symbol,
+            client_order_id,
+            side,
+            format!("No live price available for {}", pair),
+        )
+        .await;
+        return;
+    }
+
+    // Realistic 0.05% slippage + 0.10% fee
+    let slippage = 0.0005;
+    let fee_rate = 0.001;
+    let exec_price = if side.eq_ignore_ascii_case("BUY") {
+        raw_price * (1.0 + slippage)
+    } else {
+        raw_price * (1.0 - slippage)
+    };
+
+    let filter = load_symbol_filter(symbol, redis_conn).await;
+    let step_size = filter.as_ref().map(|f| f.step_size).unwrap_or(0.00001);
+
+    let gross_qty = if let Some(q) = qty.filter(|v| v.is_finite() && *v > 0.0) {
+        floor_to_step(q, step_size)
+    } else if let Some(qq) = quote_qty.filter(|v| v.is_finite() && *v > 0.0) {
+        floor_to_step(qq / exec_price, step_size)
+    } else {
+        0.0
+    };
+
+    if gross_qty <= 0.0 {
+        publish_sync_reject(
+            redis_conn,
+            cred_id,
+            "demo",
+            symbol,
+            client_order_id,
+            side,
+            "Order quantity too small".to_string(),
+        )
+        .await;
+        return;
+    }
+
+    let notional = gross_qty * exec_price;
+    let fee_usdt = notional * fee_rate;
+    let bal_key = format!("zb:acct:bal:{}", cred_id);
+
+    // Load or auto-seed $10,000 virtual USDT balance
+    let cur_usdt_opt: Option<String> = redis_conn.hget(&bal_key, "USDT").await.ok().flatten();
+    let mut usdt_bal = cur_usdt_opt
+        .and_then(|s| s.parse::<f64>().ok())
+        .unwrap_or(10_000.0);
+    let cur_base_bal: f64 = redis_conn
+        .hget::<_, _, Option<String>>(&bal_key, &base_asset)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|s| s.parse::<f64>().ok())
+        .unwrap_or(0.0);
+
+    let (new_usdt, new_base, net_qty) = if side.eq_ignore_ascii_case("BUY") {
+        let total_cost = notional + fee_usdt;
+        if usdt_bal + 0.01 < total_cost {
+            publish_sync_reject(
+                redis_conn,
+                cred_id,
+                "demo",
+                symbol,
+                client_order_id,
+                side,
+                format!(
+                    "Insufficient Demo USDT balance (${:.2} available, need ${:.2})",
+                    usdt_bal, total_cost
+                ),
+            )
+            .await;
+            return;
+        }
+        usdt_bal = (usdt_bal - total_cost).max(0.0);
+        let net_q = gross_qty;
+        (usdt_bal, cur_base_bal + net_q, net_q)
+    } else {
+        let proceeds = (notional - fee_usdt).max(0.0);
+        let rem_base = (cur_base_bal - gross_qty).max(0.0);
+        (usdt_bal + proceeds, rem_base, gross_qty)
+    };
+
+    let _: Result<(), _> = redis_conn
+        .hset_multiple(
+            &bal_key,
+            &[
+                ("USDT", format!("{:.4}", new_usdt)),
+                (base_asset.as_str(), format!("{:.8}", new_base)),
+            ],
+        )
+        .await;
+
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let now_sec = now_ms / 1000;
+    let demo_oid = format!("DEMO-{}", now_ms);
+
+    let ev = FillEvent {
+        v: WIRE_VERSION,
+        cred_id: cred_id.to_string(),
+        exchange: "demo".to_string(),
+        symbol: symbol.to_string(),
+        client_order_id: client_order_id.to_string(),
+        exchange_order_id: demo_oid.clone(),
+        side: side.to_string(),
+        status: "FILLED".to_string(),
+        executed_price: exec_price,
+        gross_qty,
+        net_qty,
+        fee_usdt,
+        error_msg: None,
+        ts_ms: now_ms,
+    };
+    if let Ok(bytes) = encode_bin(&ev) {
+        xadd_bin(redis_conn, STREAM_EXEC_FILLS, STREAM_EXEC_MAXLEN, &bytes).await;
+    }
+
+    if let Ok(db_ev) = serde_json::to_string(&serde_json::json!({
+        "type": "ORDER_UPDATED",
+        "client_order_id": client_order_id,
+        "exchange_order_id": demo_oid,
+        "status": "FILLED",
+        "executed_qty": gross_qty,
+        "avg_price": exec_price,
+        "fee_usdt": fee_usdt,
+        "updated_at": now_sec
+    })) {
+        xadd_json(redis_conn, STREAM_DB_EVENTS, STREAM_DB_MAXLEN, &db_ev).await;
+    }
+
+    // Sync updated virtual Demo wallet balance to DB + WebSocket
+    let all_bals: std::collections::HashMap<String, String> =
+        redis_conn.hgetall(&bal_key).await.unwrap_or_default();
+    let parsed_bals: serde_json::Map<String, Value> = all_bals
+        .into_iter()
+        .filter_map(|(k, v)| {
+            v.parse::<f64>()
+                .ok()
+                .filter(|n| *n > 1e-8 || k == "USDT")
+                .map(|n| (k, serde_json::json!(n)))
+        })
+        .collect();
+    if let Ok(bal_ev) = serde_json::to_string(&serde_json::json!({
+        "type": "BALANCE_UPDATED",
+        "user_id": user_id,
+        "integration_id": cred_id,
+        "exchange": "demo",
+        "balances": parsed_bals,
+        "updated_at": now_sec
+    })) {
+        xadd_json(redis_conn, STREAM_DB_EVENTS, STREAM_DB_MAXLEN, &bal_ev).await;
+    }
+
+    info!(
+        "🧪 [transporter:demo] Filled {} {} qty={:.6} @ {:.6} (fee=${:.4}, rem_usdt=${:.2}) | cid={}",
+        side, pair, gross_qty, exec_price, fee_usdt, new_usdt, client_order_id
+    );
+}
+
 async fn execute_command(
     cmd: TransporterCommand,
     egress: Arc<EgressPool>,
@@ -247,6 +449,21 @@ async fn execute_command(
                     &client_order_id,
                     &side,
                     "STALE_ORDER_EXPIRED".to_string(),
+                )
+                .await;
+                return;
+            }
+            if exchange.eq_ignore_ascii_case("demo") {
+                execute_demo_order(
+                    &mut redis_conn,
+                    &cred_id,
+                    &user_id,
+                    &symbol,
+                    &side,
+                    &client_order_id,
+                    qty,
+                    quote_qty,
+                    price,
                 )
                 .await;
                 return;

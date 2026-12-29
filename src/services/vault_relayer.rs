@@ -202,12 +202,13 @@ async fn handle_task(
     kms: &NativeKmsClient,
     http: &reqwest::Client,
     cfg: &VaultConfig,
-    conn: &mut redis::aio::ConnectionManager,
+    app_conn: &mut redis::aio::ConnectionManager,
+    trading_conn: &mut redis::aio::ConnectionManager,
     watched_vaults: &Arc<RwLock<HashSet<String>>>,
 ) -> Result<(), String> {
     let task: OnchainTask = serde_json::from_str(raw_json).map_err(|e| format!("Invalid task JSON: {}", e))?;
     info!(task_type = %task.task_type, task_id = ?task.id, "📥 [vault_relayer] Processing task");
-    set_task_status(conn, task.id.as_deref(), "PROCESSING", None, None).await;
+    set_task_status(app_conn, task.id.as_deref(), "PROCESSING", None, None).await;
 
     let now_sec = chrono::Utc::now().timestamp();
     let tx_hash = match task.task_type.as_str() {
@@ -243,7 +244,7 @@ async fn handle_task(
                     "tx_hash": &tx,
                     "ts": now_sec
                 });
-                xadd_json(conn, STREAM_DB_EVENTS, STREAM_DB_MAXLEN, &ev.to_string()).await;
+                xadd_json(trading_conn, STREAM_DB_EVENTS, STREAM_DB_MAXLEN, &ev.to_string()).await;
             }
             tx
         }
@@ -297,7 +298,7 @@ async fn handle_task(
             // Immediately invalidate cached on-chain balance so Wallet UI reflects the deduction
             let _: redis::RedisResult<()> = redis::cmd("DEL")
                 .arg(format!("balance:cache:{}:{}", cfg.chain_id, trader_account.to_lowercase()))
-                .query_async(conn)
+                .query_async(app_conn)
                 .await;
 
             // Closed-loop credit top-up: immediately credit Postgres `credit_ledger` + Redis `zb:credits`!
@@ -317,7 +318,7 @@ async fn handle_task(
                 "status": "COMPLETED",
                 "ts": now_sec
             });
-            xadd_json(conn, STREAM_DB_EVENTS, STREAM_DB_MAXLEN, &vault_tx_ev.to_string()).await;
+            xadd_json(trading_conn, STREAM_DB_EVENTS, STREAM_DB_MAXLEN, &vault_tx_ev.to_string()).await;
 
             if is_credit_topup {
                 let delta_micro = (amount * 1_000_000.0).round() as i64;
@@ -337,7 +338,7 @@ async fn handle_task(
                         },
                         "ts": now_sec
                     });
-                    xadd_json(conn, STREAM_USAGE_EVENTS, STREAM_USAGE_MAXLEN, &usage_ev.to_string()).await;
+                    xadd_json(trading_conn, STREAM_USAGE_EVENTS, STREAM_USAGE_MAXLEN, &usage_ev.to_string()).await;
                 }
             } else if fee_plan.eq_ignore_ascii_case("MARKETPLACE_STD") {
                 let listing_id = task.payload["listingId"].as_str().unwrap_or("");
@@ -353,7 +354,7 @@ async fn handle_task(
                     // Invalidate builder's balance cache so their 70% payout reflects immediately in Billing
                     let _: redis::RedisResult<()> = redis::cmd("DEL")
                         .arg(format!("balance:cache:{}:{}", cfg.chain_id, recipient.to_lowercase()))
-                        .query_async(conn)
+                        .query_async(app_conn)
                         .await;
                     let mkt_ev = serde_json::json!({
                         "type": "MARKETPLACE_PURCHASE",
@@ -369,7 +370,7 @@ async fn handle_task(
                         "tx_hash": &tx,
                         "ts": now_sec
                     });
-                    xadd_json(conn, STREAM_DB_EVENTS, STREAM_DB_MAXLEN, &mkt_ev.to_string()).await;
+                    xadd_json(trading_conn, STREAM_DB_EVENTS, STREAM_DB_MAXLEN, &mkt_ev.to_string()).await;
                 }
             }
             tx
@@ -399,15 +400,10 @@ async fn handle_task(
                 .map_err(|e| e.to_string())?;
 
             // Immediately invalidate cached on-chain balance so Wallet UI reflects the deduction
-            let _: redis::RedisResult<()> = redis::cmd("DEL")
-                .arg(format!("balance:cache:{}:{}", cfg.chain_id, trader_account.to_lowercase()))
-                .query_async(conn)
-                .await;
-
             let acct_lower = trader_account.to_lowercase();
             let _: redis::RedisResult<()> = redis::cmd("DEL")
                 .arg(format!("balance:cache:{}:{}", cfg.chain_id, acct_lower))
-                .query_async(conn)
+                .query_async(app_conn)
                 .await;
 
             let ev = serde_json::json!({
@@ -422,7 +418,7 @@ async fn handle_task(
                 "status": "COMPLETED",
                 "ts": now_sec
             });
-            xadd_json(conn, STREAM_DB_EVENTS, STREAM_DB_MAXLEN, &ev.to_string()).await;
+            xadd_json(trading_conn, STREAM_DB_EVENTS, STREAM_DB_MAXLEN, &ev.to_string()).await;
             tx
         }
         "COMMIT_SNAPSHOT" => {
@@ -453,12 +449,17 @@ async fn handle_task(
     };
 
     info!("✅ [vault_relayer] Confirmed {} | tx={}", task.task_type, tx_hash);
-    set_task_status(conn, task.id.as_deref(), "CONFIRMED", Some(&tx_hash), None).await;
+    set_task_status(app_conn, task.id.as_deref(), "CONFIRMED", Some(&tx_hash), None).await;
     Ok(())
 }
 
 pub async fn run() {
-    let redis_url = env::var("REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379/0".to_string());
+    let trading_redis_url =
+        env::var("REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379/0".to_string());
+    let app_redis_url = env::var("APP_REDIS_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| trading_redis_url.clone());
     let cfg = VaultConfig::from_env();
     let signer = match GcpKmsSigner::from_env() {
         Ok(s) => Arc::new(s),
@@ -471,21 +472,38 @@ pub async fn run() {
     let http = reqwest::Client::new();
 
     info!(
-        "⛓️ [ZADBOLT vault_relayer] Ready | chain_id={} | relayer={} | factory={}",
+        "⛓️ [ZADBOLT vault_relayer] Ready | chain_id={} | relayer={} | factory={} | split_app_redis={}",
         cfg.chain_id,
         kms.address(),
-        cfg.factory_address
+        cfg.factory_address,
+        app_redis_url != trading_redis_url
     );
 
-    let client = redis::Client::open(redis_url.as_str()).expect("Invalid REDIS_URL");
-    let mut conn = client
+    let app_client = redis::Client::open(app_redis_url.as_str()).expect("Invalid APP_REDIS_URL");
+    let mut app_conn = app_client
         .get_connection_manager()
         .await
-        .expect("Failed to connect Redis");
+        .expect("Failed to connect App Redis");
 
-    xgroup_ensure(&mut conn, STREAM_ONCHAIN_TASKS, GROUP_VAULT_RELAYER).await;
+    let mut trading_conn = if app_redis_url == trading_redis_url {
+        app_conn.clone()
+    } else {
+        let trading_client =
+            redis::Client::open(trading_redis_url.as_str()).expect("Invalid REDIS_URL");
+        trading_client
+            .get_connection_manager()
+            .await
+            .expect("Failed to connect Trading Redis")
+    };
+
+    xgroup_ensure(&mut app_conn, STREAM_ONCHAIN_TASKS, GROUP_VAULT_RELAYER).await;
     let watched_vaults: Arc<RwLock<HashSet<String>>> = Arc::new(RwLock::new(HashSet::new()));
-    spawn_deposit_watcher(cfg.clone(), redis_url.clone(), watched_vaults.clone());
+    spawn_deposit_watcher(
+        cfg.clone(),
+        app_redis_url.clone(),
+        trading_redis_url.clone(),
+        watched_vaults.clone(),
+    );
 
     let consumer = "vault_relayer_1";
     let mut draining_pending = true;
@@ -494,7 +512,7 @@ pub async fn run() {
         let start_id = if draining_pending { "0" } else { ">" };
         let block_ms = if draining_pending { 0 } else { 3000 };
         match xread_group_bytes(
-            &mut conn,
+            &mut app_conn,
             STREAM_ONCHAIN_TASKS,
             GROUP_VAULT_RELAYER,
             consumer,
@@ -509,18 +527,26 @@ pub async fn run() {
                 let mut acked = Vec::with_capacity(entries.len());
                 for (entry_id, raw) in entries {
                     if let Ok(payload) = String::from_utf8(raw) {
-                        if let Err(err) =
-                            handle_task(&payload, &kms, &http, &cfg, &mut conn, &watched_vaults).await
+                        if let Err(err) = handle_task(
+                            &payload,
+                            &kms,
+                            &http,
+                            &cfg,
+                            &mut app_conn,
+                            &mut trading_conn,
+                            &watched_vaults,
+                        )
+                        .await
                         {
                             warn!("❌ [vault_relayer] Task {} failed: {}", entry_id, err);
                             if let Ok(t) = serde_json::from_str::<OnchainTask>(&payload) {
-                                set_task_status(&mut conn, t.id.as_deref(), "FAILED", None, Some(&err)).await;
+                                set_task_status(&mut app_conn, t.id.as_deref(), "FAILED", None, Some(&err)).await;
                             }
                         }
                     }
                     acked.push(entry_id);
                 }
-                xack_ids(&mut conn, STREAM_ONCHAIN_TASKS, GROUP_VAULT_RELAYER, &acked).await;
+                xack_ids(&mut app_conn, STREAM_ONCHAIN_TASKS, GROUP_VAULT_RELAYER, &acked).await;
             }
             Ok(_) => {
                 if draining_pending {
@@ -529,7 +555,7 @@ pub async fn run() {
             }
             Err(e) => {
                 warn!("⚠️ [vault_relayer] XREADGROUP error: {}", e);
-                xgroup_ensure(&mut conn, STREAM_ONCHAIN_TASKS, GROUP_VAULT_RELAYER).await;
+                xgroup_ensure(&mut app_conn, STREAM_ONCHAIN_TASKS, GROUP_VAULT_RELAYER).await;
                 tokio::time::sleep(Duration::from_secs(2)).await;
             }
         }
@@ -582,13 +608,21 @@ async fn rpc_block_number(http: &reqwest::Client, rpc_url: &str) -> Option<u64> 
 
 fn spawn_deposit_watcher(
     cfg: VaultConfig,
-    redis_url: String,
+    app_redis_url: String,
+    trading_redis_url: String,
     watched_vaults: Arc<RwLock<HashSet<String>>>,
 ) {
     tokio::spawn(async move {
         let http = reqwest::Client::new();
-        let Ok(client) = redis::Client::open(redis_url.as_str()) else { return };
-        let Ok(mut conn) = client.get_connection_manager().await else { return };
+        let Ok(app_client) = redis::Client::open(app_redis_url.as_str()) else { return };
+        let Ok(mut app_conn) = app_client.get_connection_manager().await else { return };
+        let mut trading_conn = if app_redis_url == trading_redis_url {
+            app_conn.clone()
+        } else {
+            let Ok(tc) = redis::Client::open(trading_redis_url.as_str()) else { return };
+            let Ok(tm) = tc.get_connection_manager().await else { return };
+            tm
+        };
 
         let mut token_addrs: Vec<String> = Vec::new();
         if cfg.usdt_address.starts_with("0x") && cfg.usdt_address.len() == 42 {
@@ -687,7 +721,7 @@ fn spawn_deposit_watcher(
 
                                 let _: redis::RedisResult<()> = redis::cmd("DEL")
                                     .arg(format!("balance:cache:{}:{}", cfg.chain_id, to_addr))
-                                    .query_async(&mut conn)
+                                    .query_async(&mut app_conn)
                                     .await;
 
                                 let ev = serde_json::json!({
@@ -703,7 +737,7 @@ fn spawn_deposit_watcher(
                                     "status": "COMPLETED",
                                     "ts": chrono::Utc::now().timestamp()
                                 });
-                                xadd_json(&mut conn, STREAM_DB_EVENTS, STREAM_DB_MAXLEN, &ev.to_string()).await;
+                                xadd_json(&mut trading_conn, STREAM_DB_EVENTS, STREAM_DB_MAXLEN, &ev.to_string()).await;
                             }
                         }
                     }

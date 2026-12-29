@@ -465,8 +465,12 @@ async fn sync_active_execution_bots(
     let bots: Vec<ActiveBotRow> = raw_bots
         .into_iter()
         .filter(|b| {
+            let ex = b.exchange.trim().to_lowercase();
+            // Built-in virtual Demo exchange is always allowed
+            if ex == "demo" {
+                return true;
+            }
             if let Some(allowed) = &enabled_exchanges {
-                let ex = b.exchange.trim().to_lowercase();
                 if !allowed.contains(&ex) {
                     warn!(
                         "🛡️ [workflow_parser] Bot {} skipped — exchange '{}' is disabled in Admin allowlist",
@@ -504,6 +508,7 @@ async fn sync_active_execution_bots(
     }
 
     let mut valid_mkt_access: HashSet<(String, String)> = HashSet::new();
+    let mut demo_only_mkt_access: HashSet<(String, String)> = HashSet::new();
     if !mkt_listing_ids.is_empty() {
         let now_sec = chrono::Utc::now().timestamp();
         let lid_vec: Vec<String> = mkt_listing_ids.iter().cloned().collect();
@@ -554,7 +559,15 @@ async fn sync_active_execution_bots(
                     Some(exp) => exp > now_sec,
                 };
                 if not_expired {
-                    valid_mkt_access.insert((uid, lid));
+                    let is_demo_trial = d
+                        .get_str("passType")
+                        .map(|s| s.eq_ignore_ascii_case("DEMO_TRIAL"))
+                        .unwrap_or(false);
+                    if is_demo_trial {
+                        demo_only_mkt_access.insert((uid, lid));
+                    } else {
+                        valid_mkt_access.insert((uid, lid));
+                    }
                 }
             }
         }
@@ -589,6 +602,8 @@ async fn sync_active_execution_bots(
         }
 
         // Check marketplace pass entitlements for all `mkt:` workflows attached to this bot
+        // (DEMO_TRIAL passes are strictly restricted to `exchange == "demo"` bots)
+        let is_demo_bot = b.exchange.trim().eq_ignore_ascii_case("demo");
         let mut mkt_unauthorized = false;
         for wf_opt in [setup, entry, exec] {
             if let Some(lid) = wf_opt
@@ -597,10 +612,13 @@ async fn sync_active_execution_bots(
                 .map(|(lid, _)| lid.trim())
                 .filter(|lid| !lid.is_empty())
             {
-                if !valid_mkt_access.contains(&(b.user_id.clone(), lid.to_string())) {
+                let key = (b.user_id.clone(), lid.to_string());
+                let allowed = valid_mkt_access.contains(&key)
+                    || (is_demo_bot && demo_only_mkt_access.contains(&key));
+                if !allowed {
                     warn!(
-                        "🔒 [workflow_parser] Bot {} (user {}) blocked from opening new trades — Marketplace pass for '{}' is missing or expired",
-                        bot_id, b.user_id, lid
+                        "🔒 [workflow_parser] Bot {} (user {}, exchange={}) blocked — Marketplace pass for '{}' is missing, expired, or demo-only",
+                        bot_id, b.user_id, b.exchange, lid
                     );
                     mkt_unauthorized = true;
                     break;
