@@ -3,6 +3,7 @@ pub mod db_worker;
 pub mod entry_scanner;
 pub mod executor;
 pub mod filters_sync;
+pub mod notifications_worker;
 pub mod scanner;
 pub mod transporter;
 pub mod usage_tracker;

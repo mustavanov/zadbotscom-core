@@ -966,8 +966,7 @@ pub async fn run() {
     };
 
     let mongo_uri = env::var("MONGODB_URI").unwrap_or_default();
-    let (bot_logs_coll, trading_wallets_coll, listings_coll, snapshots_coll, users_coll): (
-        Option<Collection<Document>>,
+    let (bot_logs_coll, trading_wallets_coll, listings_coll, snapshots_coll): (
         Option<Collection<Document>>,
         Option<Collection<Document>>,
         Option<Collection<Document>>,
@@ -999,28 +998,24 @@ pub async fn run() {
 
                 let mkt_coll = db.collection::<Document>("marketplace_listings");
                 let snap_coll = db.collection::<Document>("credit_snapshots");
-                let usr_coll = db.collection::<Document>("users");
 
-                info!("✅ [db_worker] Connected to MongoDB `{}` (`bot_logs` + `trading_wallets` + `marketplace_listings` + `credit_snapshots` + `users`)", db_name);
-                (Some(logs_coll), Some(wallets_coll), Some(mkt_coll), Some(snap_coll), Some(usr_coll))
+                info!("✅ [db_worker] Connected to MongoDB `{}` (`bot_logs` + `trading_wallets` + `marketplace_listings` + `credit_snapshots`)", db_name);
+                (Some(logs_coll), Some(wallets_coll), Some(mkt_coll), Some(snap_coll))
             }
             Err(e) => {
                 warn!("⚠️ [db_worker] MongoDB deferred: {}", e);
-                (None, None, None, None, None)
+                (None, None, None, None)
             }
         }
     } else {
         warn!("⚠️ [db_worker] MONGODB_URI not set; bot_logs & trading_wallets persistence disabled");
-        (None, None, None, None, None)
+        (None, None, None, None)
     };
 
     let livestats_debounce: Arc<tokio::sync::Mutex<HashMap<String, std::time::Instant>>> =
         Arc::new(tokio::sync::Mutex::new(HashMap::new()));
 
-    let tg_dispatcher = TelegramDispatcher::new(users_coll.clone());
-    if tg_dispatcher.is_enabled() {
-        info!("📨 [db_worker] Official Telegram Alerts Bot dispatcher ready (Personal DM only)");
-    }
+    let tg_dispatcher = NotificationPublisher::new(&redis_url).await;
 
     // Spawn Admin-configurable Merkle Credit Snapshot worker
     if let Some(ref pg_pool) = pg_pool {
@@ -2565,43 +2560,24 @@ fn spawn_credit_snapshot_worker(
     });
 }
 
+/// Thin fire-and-forget publisher onto `stream:notifications` (`APP_REDIS_URL`).
+/// Keeps `db_worker` 100% free of outbound HTTP calls; `notifications_worker` fans out to Telegram / Email / etc.
 #[derive(Clone)]
-struct TelegramDispatcher {
-    bot_token: Option<String>,
-    users_coll: Option<Collection<Document>>,
-    http: reqwest::Client,
-    cooldowns: Arc<tokio::sync::Mutex<HashMap<String, Instant>>>,
+struct NotificationPublisher {
+    conn: Option<redis::aio::ConnectionManager>,
 }
 
-impl TelegramDispatcher {
-    fn new(users_coll: Option<Collection<Document>>) -> Self {
-        let bot_token = env::var("TELEGRAM_BOT_TOKEN")
+impl NotificationPublisher {
+    async fn new(trading_redis_url: &str) -> Self {
+        let app_url = env::var("APP_REDIS_URL")
             .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        Self {
-            bot_token,
-            users_coll,
-            http: reqwest::Client::new(),
-            cooldowns: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
-        }
-    }
-
-    fn is_enabled(&self) -> bool {
-        self.bot_token.is_some() && self.users_coll.is_some()
-    }
-
-    async fn fetch_user_doc(users: &Collection<Document>, user_id: &str) -> Option<Document> {
-        if let Ok(oid) = mongodb::bson::oid::ObjectId::parse_str(user_id) {
-            if let Ok(Some(d)) = users.find_one(doc! { "_id": oid }).await {
-                return Some(d);
-            }
-        }
-        users
-            .find_one(doc! { "$or": [{ "userId": user_id }, { "email": user_id }] })
-            .await
-            .ok()
-            .flatten()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| trading_redis_url.to_string());
+        let conn = match redis::Client::open(app_url.as_str()) {
+            Ok(c) => c.get_connection_manager().await.ok(),
+            Err(_) => None,
+        };
+        Self { conn }
     }
 
     fn notify(
@@ -2612,114 +2588,32 @@ impl TelegramDispatcher {
         cooldown_secs: u64,
         html_msg: String,
     ) {
-        let (Some(token), Some(users)) = (self.bot_token.clone(), self.users_coll.clone()) else {
-            return;
-        };
-        let uid = user_id.to_string();
-        let http = self.http.clone();
-        let cooldowns = self.cooldowns.clone();
-
+        let Some(mut conn) = self.conn.clone() else { return };
+        let payload = serde_json::json!({
+            "user_id": user_id,
+            "category": category,
+            "html": html_msg,
+            "dedup_key": dedup_key,
+            "cooldown_secs": cooldown_secs,
+        })
+        .to_string();
         tokio::spawn(async move {
-            if let Some(ref key) = dedup_key {
-                let mut guard = cooldowns.lock().await;
-                if let Some(prev) = guard.get(key) {
-                    if prev.elapsed() < Duration::from_secs(cooldown_secs) {
-                        return;
-                    }
-                }
-                guard.insert(key.clone(), Instant::now());
-            }
-
-            let Some(user_doc) = Self::fetch_user_doc(&users, &uid).await else { return };
-            let chat_id = user_doc
-                .get_i64("telegramChatId")
-                .or_else(|_| user_doc.get_i32("telegramChatId").map(|v| v as i64))
-                .or_else(|_| user_doc.get_f64("telegramChatId").map(|v| v as i64))
-                .unwrap_or(0);
-            // HARD RULE: Personal DM only (chat_id > 0)
-            if chat_id <= 0 {
-                return;
-            }
-
-            if let Ok(alerts_doc) = user_doc.get_document("telegramAlerts") {
-                if let Ok(enabled) = alerts_doc.get_bool(category) {
-                    if !enabled {
-                        return;
-                    }
-                }
-            }
-
-            let url = format!("https://api.telegram.org/bot{}/sendMessage", token);
-            let body = serde_json::json!({
-                "chat_id": chat_id,
-                "text": html_msg,
-                "parse_mode": "HTML",
-                "disable_web_page_preview": true,
-            });
-            let _ = http.post(&url).json(&body).timeout(Duration::from_secs(6)).send().await;
+            crate::wire::xadd_json(&mut conn, "stream:notifications", 10_000, &payload).await;
         });
     }
 
     fn check_low_credits(&self, user_id: &str, balance_micro_usd: i64) {
-        let (Some(token), Some(users)) = (self.bot_token.clone(), self.users_coll.clone()) else {
-            return;
-        };
-        let uid = user_id.to_string();
-        let http = self.http.clone();
-        let cooldowns = self.cooldowns.clone();
-
+        let Some(mut conn) = self.conn.clone() else { return };
+        let payload = serde_json::json!({
+            "user_id": user_id,
+            "category": "lowCredits",
+            "balance_micro_usd": balance_micro_usd,
+            "dedup_key": format!("low_credit:{}", user_id),
+            "cooldown_secs": 12 * 3600,
+        })
+        .to_string();
         tokio::spawn(async move {
-            let credits_rem = balance_micro_usd / 1000;
-            let Some(user_doc) = Self::fetch_user_doc(&users, &uid).await else { return };
-            let chat_id = user_doc
-                .get_i64("telegramChatId")
-                .or_else(|_| user_doc.get_i32("telegramChatId").map(|v| v as i64))
-                .or_else(|_| user_doc.get_f64("telegramChatId").map(|v| v as i64))
-                .unwrap_or(0);
-            if chat_id <= 0 {
-                return;
-            }
-
-            let mut enabled = true;
-            let mut threshold_credits: i64 = 500;
-            if let Ok(alerts_doc) = user_doc.get_document("telegramAlerts") {
-                if let Ok(en) = alerts_doc.get_bool("lowCredits") {
-                    enabled = en;
-                }
-                if let Ok(th) = alerts_doc
-                    .get_i64("lowCreditThresholdCredits")
-                    .or_else(|_| alerts_doc.get_i32("lowCreditThresholdCredits").map(|v| v as i64))
-                    .or_else(|_| alerts_doc.get_f64("lowCreditThresholdCredits").map(|v| v as i64))
-                {
-                    threshold_credits = th.max(0);
-                }
-            }
-            if !enabled || threshold_credits <= 0 || credits_rem > threshold_credits {
-                return;
-            }
-
-            let key = format!("low_credit:{}", uid);
-            {
-                let mut guard = cooldowns.lock().await;
-                if let Some(prev) = guard.get(&key) {
-                    if prev.elapsed() < Duration::from_secs(12 * 3600) {
-                        return;
-                    }
-                }
-                guard.insert(key, Instant::now());
-            }
-
-            let url = format!("https://api.telegram.org/bot{}/sendMessage", token);
-            let body = serde_json::json!({
-                "chat_id": chat_id,
-                "text": format!(
-                    "⚡ <b>Low Credits Alert</b>\n\nYour ZADBOTS balance is down to <b>{} Credits</b> (below your {} Credit threshold).\nTop up in <b>Billing</b> so your automated bots keep running uninterrupted.",
-                    credits_rem.max(0), threshold_credits
-                ),
-                "parse_mode": "HTML",
-                "disable_web_page_preview": true,
-            });
-            let _ = http.post(&url).json(&body).timeout(Duration::from_secs(6)).send().await;
+            crate::wire::xadd_json(&mut conn, "stream:notifications", 10_000, &payload).await;
         });
     }
 }
