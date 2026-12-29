@@ -441,9 +441,17 @@ async fn handle_task(
                 parse_or_hash_bytes32(merkle_root),
                 total_micro,
             );
-            kms.execute_transaction(&cfg.params_address, &calldata)
+            let tx = kms
+                .execute_transaction(&cfg.params_address, &calldata)
                 .await
-                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())?;
+            let snap_ev = serde_json::json!({
+                "type": "SNAPSHOT_COMMITTED",
+                "snapshot_id": snapshot_id,
+                "tx_hash": &tx,
+            });
+            xadd_json(trading_conn, STREAM_DB_EVENTS, STREAM_DB_MAXLEN, &snap_ev.to_string()).await;
+            tx
         }
         other => return Err(format!("Unsupported vault task: {}", other)),
     };

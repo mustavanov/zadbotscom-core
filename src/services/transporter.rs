@@ -218,13 +218,21 @@ async fn execute_demo_order(
     let pair = format!("{}USDT", symbol.to_uppercase().trim_end_matches("USDT"));
     let base_asset = pair.trim_end_matches("USDT").to_string();
 
-    // 1. Resolve live Binance price from Redis
-    let tick: Option<PriceTick> = redis_conn
-        .get::<_, Option<Vec<u8>>>(key_price("binance", &pair))
+    // 1. Resolve live Binance price from Redis (`watcher_binance` keys by base symbol e.g. `ETH`, fallback `ETHUSDT`)
+    let mut tick: Option<PriceTick> = redis_conn
+        .get::<_, Option<Vec<u8>>>(key_price("binance", &base_asset))
         .await
         .ok()
         .flatten()
         .and_then(|b| decode_bin::<PriceTick>(&b).ok());
+    if tick.is_none() {
+        tick = redis_conn
+            .get::<_, Option<Vec<u8>>>(key_price("binance", &pair))
+            .await
+            .ok()
+            .flatten()
+            .and_then(|b| decode_bin::<PriceTick>(&b).ok());
+    }
 
     let raw_price = if side.eq_ignore_ascii_case("BUY") {
         tick.as_ref()

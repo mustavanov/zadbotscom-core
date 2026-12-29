@@ -636,6 +636,7 @@ async fn sync_active_execution_bots(
             (Some(s), Some(e), exec_opt) => {
                 routes.entry(s.to_string()).or_default().push(WatcherRoute::FunnelSetup {
                     bot_id: bot_id.clone(),
+                    user_id: b.user_id.clone(),
                     entry_workflow_id: e.to_string(),
                 });
                 entry_wf_ids.insert(e.to_string());

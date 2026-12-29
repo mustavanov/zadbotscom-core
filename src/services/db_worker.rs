@@ -380,6 +380,11 @@ enum DbEventEnvelope {
         #[serde(default)]
         reason: String,
     },
+    #[serde(rename = "SNAPSHOT_COMMITTED")]
+    SnapshotCommitted {
+        snapshot_id: i64,
+        tx_hash: String,
+    },
     #[serde(rename = "BOT_STATUS_CHANGED")]
     BotStatusChanged {
         bot_id: String,
@@ -961,7 +966,9 @@ pub async fn run() {
     };
 
     let mongo_uri = env::var("MONGODB_URI").unwrap_or_default();
-    let (bot_logs_coll, trading_wallets_coll): (
+    let (bot_logs_coll, trading_wallets_coll, listings_coll, snapshots_coll): (
+        Option<Collection<Document>>,
+        Option<Collection<Document>>,
         Option<Collection<Document>>,
         Option<Collection<Document>>,
     ) = if !mongo_uri.trim().is_empty() {
@@ -989,18 +996,33 @@ pub async fn run() {
                 let _ = wallets_coll.create_index(uniq_idx).await;
                 let _ = wallets_coll.create_index(user_idx).await;
 
-                info!("✅ [db_worker] Connected to MongoDB `{}` (`bot_logs` + `trading_wallets`)", db_name);
-                (Some(logs_coll), Some(wallets_coll))
+                let mkt_coll = db.collection::<Document>("marketplace_listings");
+                let snap_coll = db.collection::<Document>("credit_snapshots");
+
+                info!("✅ [db_worker] Connected to MongoDB `{}` (`bot_logs` + `trading_wallets` + `marketplace_listings` + `credit_snapshots`)", db_name);
+                (Some(logs_coll), Some(wallets_coll), Some(mkt_coll), Some(snap_coll))
             }
             Err(e) => {
                 warn!("⚠️ [db_worker] MongoDB deferred: {}", e);
-                (None, None)
+                (None, None, None, None)
             }
         }
     } else {
         warn!("⚠️ [db_worker] MONGODB_URI not set; bot_logs & trading_wallets persistence disabled");
-        (None, None)
+        (None, None, None, None)
     };
+
+    let livestats_debounce: Arc<tokio::sync::Mutex<HashMap<String, std::time::Instant>>> =
+        Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+
+    // Spawn Admin-configurable Merkle Credit Snapshot worker
+    if let Some(ref pg_pool) = pg_pool {
+        spawn_credit_snapshot_worker(
+            pg_pool.clone(),
+            snapshots_coll.clone(),
+            redis_url.clone(),
+        );
+    }
 
     // Real-time authenticated WebSocket hub (non-blocking bounded fan-out per user)
     let ws_hub = WsHub::default();
@@ -1868,6 +1890,16 @@ pub async fn run() {
                                         "closedAt": closed_at,
                                     });
                                     ws_hub.publish_to_user(&uid, ws_msg.to_string());
+
+                                    // Event-driven Marketplace `liveStats` refresh (debounced 60s, non-blocking)
+                                    if let Some(ref mkt_coll) = listings_coll {
+                                        spawn_refresh_listing_livestats(
+                                            pool.clone(),
+                                            mkt_coll.clone(),
+                                            bid.clone(),
+                                            livestats_debounce.clone(),
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -2045,6 +2077,27 @@ pub async fn run() {
                                 ws_hub.publish_to_user(&uid, ws_msg.to_string());
                             }
                         }
+                        Ok(DbEventEnvelope::SnapshotCommitted {
+                            snapshot_id,
+                            tx_hash,
+                        }) => {
+                            let _ = sqlx::query(
+                                "UPDATE credit_snapshots SET tx_hash = $2 WHERE snapshot_id = $1",
+                            )
+                            .bind(snapshot_id)
+                            .bind(&tx_hash)
+                            .execute(pool)
+                            .await;
+                            if let Some(ref sc) = snapshots_coll {
+                                let _ = sc
+                                    .update_one(
+                                        doc! { "snapshotId": snapshot_id },
+                                        doc! { "$set": { "txHash": &tx_hash } },
+                                    )
+                                    .await;
+                            }
+                            info!("🌳 [db_worker] Merkle Credit Snapshot #{} confirmed on-chain: {}", snapshot_id, tx_hash);
+                        }
                         Err(e) => warn!("⚠️ [db_worker] Ignored unknown event: {}", e),
                         }
                     }
@@ -2079,4 +2132,369 @@ pub async fn run() {
             }
         }
     }
+}
+
+/// Event-driven Marketplace `liveStats` updater (triggered on live `TRADE_CLOSED`, debounced 60s per listing).
+fn spawn_refresh_listing_livestats(
+    pool: PgPool,
+    listings_coll: Collection<Document>,
+    bot_id: String,
+    debounce: Arc<tokio::sync::Mutex<HashMap<String, Instant>>>,
+) {
+    tokio::spawn(async move {
+        let Ok(bid) = Uuid::parse_str(&bot_id) else { return };
+        let Ok(Some((exchange, setup_id, entry_id, exec_id))) = sqlx::query_as::<
+            _,
+            (String, Option<String>, Option<String>, Option<String>),
+        >(
+            "SELECT exchange, setup_workflow_id, entry_workflow_id, execution_workflow_id FROM bots WHERE id = $1",
+        )
+        .bind(bid)
+        .fetch_optional(&pool)
+        .await
+        else {
+            return;
+        };
+
+        // Strictly exclude Demo paper trades from Marketplace liveStats
+        if exchange.eq_ignore_ascii_case("demo") {
+            return;
+        }
+
+        let wf_ids: Vec<String> = [setup_id, entry_id, exec_id]
+            .into_iter()
+            .flatten()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if wf_ids.is_empty() {
+            return;
+        }
+
+        let mut listing_ids: Vec<String> = Vec::new();
+        for w in &wf_ids {
+            if let Some(rest) = w.strip_prefix("mkt:") {
+                if let Some(lid) = rest.split(':').next() {
+                    if !lid.is_empty() {
+                        listing_ids.push(lid.to_string());
+                    }
+                }
+            }
+        }
+
+        let filter = doc! {
+            "status": "ACTIVE",
+            "$or": [
+                { "listingId": { "$in": &listing_ids } },
+                { "templateId": { "$in": &wf_ids } },
+                { "setupTemplateId": { "$in": &wf_ids } },
+                { "entryTemplateId": { "$in": &wf_ids } },
+                { "executionTemplateId": { "$in": &wf_ids } },
+            ]
+        };
+
+        let Ok(mut cursor) = listings_coll.find(filter).await else { return };
+        let mut matched: Vec<(String, String, Vec<String>)> = Vec::new();
+        while let Some(Ok(doc)) = cursor.next().await {
+            let Ok(lid) = doc.get_str("listingId").map(|s| s.to_string()) else { continue };
+            let Ok(owner_id) = doc.get_str("ownerId").map(|s| s.to_string()) else { continue };
+            let mut cands = vec![
+                format!("mkt:{}:setup", lid),
+                format!("mkt:{}:entry", lid),
+                format!("mkt:{}:exec", lid),
+            ];
+            for field in ["templateId", "setupTemplateId", "entryTemplateId", "executionTemplateId"] {
+                if let Ok(v) = doc.get_str(field) {
+                    let s = v.trim();
+                    if !s.is_empty() && !s.starts_with("bundle:") {
+                        cands.push(s.to_string());
+                    }
+                }
+            }
+            matched.push((lid, owner_id, cands));
+        }
+
+        for (lid, owner_id, cands) in matched {
+            {
+                let mut guard = debounce.lock().await;
+                if let Some(last) = guard.get(&lid) {
+                    if last.elapsed() < Duration::from_secs(60) {
+                        continue;
+                    }
+                }
+                guard.insert(lid.clone(), Instant::now());
+            }
+
+            let row = sqlx::query_as::<_, (i64, i64, f64, f64, f64)>(
+                r#"
+                SELECT
+                  COUNT(*)::BIGINT AS total,
+                  COUNT(*) FILTER (WHERE t.realized_pnl_usdt > 0)::BIGINT AS wins,
+                  COALESCE(SUM(t.realized_pnl_usdt) FILTER (WHERE t.realized_pnl_usdt > 0), 0)::DOUBLE PRECISION AS gross_win,
+                  COALESCE(SUM(ABS(t.realized_pnl_usdt)) FILTER (WHERE t.realized_pnl_usdt < 0), 0)::DOUBLE PRECISION AS gross_loss,
+                  COALESCE(SUM(t.realized_pnl_usdt), 0)::DOUBLE PRECISION AS net_pnl
+                FROM trades t
+                INNER JOIN bots b ON b.id = t.bot_id
+                WHERE t.user_id = $1
+                  AND t.status = 'CLOSED'
+                  AND LOWER(t.exchange) <> 'demo'
+                  AND (b.setup_workflow_id = ANY($2) OR b.entry_workflow_id = ANY($2) OR b.execution_workflow_id = ANY($2))
+                "#,
+            )
+            .bind(&owner_id)
+            .bind(&cands)
+            .fetch_optional(&pool)
+            .await
+            .ok()
+            .flatten();
+
+            let active_row = sqlx::query_as::<_, (i64, f64)>(
+                r#"
+                SELECT
+                  COUNT(*)::BIGINT AS active_bots,
+                  COALESCE(SUM(COALESCE((config->>'maxCapitalUsdt')::DOUBLE PRECISION, 500)), 0)::DOUBLE PRECISION AS funded
+                FROM bots
+                WHERE user_id = $1
+                  AND status = 'ACTIVE'
+                  AND LOWER(exchange) <> 'demo'
+                  AND (setup_workflow_id = ANY($2) OR entry_workflow_id = ANY($2) OR execution_workflow_id = ANY($2))
+                "#,
+            )
+            .bind(&owner_id)
+            .bind(&cands)
+            .fetch_optional(&pool)
+            .await
+            .ok()
+            .flatten();
+
+            if let Some((total, wins, gross_win, gross_loss, net_pnl)) = row {
+                let (active_bots, funded) = active_row.unwrap_or((0, 0.0));
+                let wr = if total > 0 {
+                    ((wins as f64 / total as f64) * 10000.0).round() / 100.0
+                } else {
+                    0.0
+                };
+                let pf = if gross_loss > 0.0 {
+                    ((gross_win / gross_loss) * 100.0).round() / 100.0
+                } else if gross_win > 0.0 {
+                    9.99
+                } else {
+                    0.0
+                };
+                let now_sec = chrono::Utc::now().timestamp();
+                let _ = listings_coll
+                    .update_one(
+                        doc! { "listingId": &lid },
+                        doc! {
+                            "$set": {
+                                "liveStats": {
+                                    "trades": total,
+                                    "winRatePct": wr,
+                                    "profitFactor": pf,
+                                    "netPnlUsdt": (net_pnl * 100.0).round() / 100.0,
+                                    "activeBots": active_bots,
+                                    "fundedUsdt": (funded * 100.0).round() / 100.0,
+                                    "verifiedAt": now_sec,
+                                }
+                            }
+                        },
+                    )
+                    .await;
+            }
+        }
+    });
+}
+
+fn keccak256_bytes(data: &[u8]) -> [u8; 32] {
+    use sha3::{Digest, Keccak256};
+    let mut h = Keccak256::new();
+    h.update(data);
+    let out = h.finalize();
+    let mut arr = [0u8; 32];
+    arr.copy_from_slice(&out);
+    arr
+}
+
+fn compute_merkle_root(leaves: &[[u8; 32]]) -> String {
+    if leaves.is_empty() {
+        return format!("0x{}", hex::encode([0u8; 32]));
+    }
+    let mut level: Vec<[u8; 32]> = leaves.to_vec();
+    while level.len() > 1 {
+        let mut next = Vec::with_capacity((level.len() + 1) / 2);
+        let mut i = 0;
+        while i < level.len() {
+            let left = level[i];
+            let right = if i + 1 < level.len() { level[i + 1] } else { left };
+            let mut buf = [0u8; 64];
+            if left <= right {
+                buf[..32].copy_from_slice(&left);
+                buf[32..].copy_from_slice(&right);
+            } else {
+                buf[..32].copy_from_slice(&right);
+                buf[32..].copy_from_slice(&left);
+            }
+            next.push(keccak256_bytes(&buf));
+            i += 2;
+        }
+        level = next;
+    }
+    format!("0x{}", hex::encode(level[0]))
+}
+
+/// Admin-configurable Merkle Credit Snapshot worker:
+/// Reads `creditSnapshotEnabled` & `creditSnapshotIntervalHours` from `zb:billing:config`
+/// and also honors manual triggers via `zb:credits:snapshot:trigger`.
+fn spawn_credit_snapshot_worker(
+    pool: PgPool,
+    snapshots_coll: Option<Collection<Document>>,
+    trading_redis_url: String,
+) {
+    tokio::spawn(async move {
+        let app_redis_url = env::var("APP_REDIS_URL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| trading_redis_url.clone());
+
+        let Ok(trading_client) = redis::Client::open(trading_redis_url.as_str()) else { return };
+        let Ok(mut trading_conn) = trading_client.get_connection_manager().await else { return };
+        let mut app_conn = if app_redis_url == trading_redis_url {
+            trading_conn.clone()
+        } else {
+            let Ok(ac) = redis::Client::open(app_redis_url.as_str()) else { return };
+            let Ok(am) = ac.get_connection_manager().await else { return };
+            am
+        };
+
+        info!("🌳 [db_worker] Merkle Credit Snapshot worker started (Admin-configurable cadence)");
+
+        loop {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+
+            // Check manual trigger from Admin panel
+            let manual_trigger: Option<String> = redis::cmd("GETDEL")
+                .arg("zb:credits:snapshot:trigger")
+                .query_async(&mut app_conn)
+                .await
+                .ok()
+                .flatten();
+
+            // Read Admin-configured schedule from `zb:billing:config`
+            let mut enabled = true;
+            let mut interval_hours: i64 = 24;
+            if let Ok(Some(raw_cfg)) = redis::cmd("GET")
+                .arg("zb:billing:config")
+                .query_async::<Option<String>>(&mut trading_conn)
+                .await
+            {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw_cfg) {
+                    if let Some(en) = v.get("creditSnapshotEnabled").and_then(|x| x.as_bool()) {
+                        enabled = en;
+                    }
+                    if let Some(hrs) = v.get("creditSnapshotIntervalHours").and_then(|x| x.as_i64()) {
+                        interval_hours = hrs.clamp(1, 720);
+                    }
+                }
+            }
+
+            if manual_trigger.is_none() && !enabled {
+                continue;
+            }
+
+            let now_sec = chrono::Utc::now().timestamp();
+            let last_meta = sqlx::query_as::<_, (i64, i64)>(
+                "SELECT COALESCE(MAX(snapshot_id), 0)::BIGINT, COALESCE(MAX(created_at), 0)::BIGINT FROM credit_snapshots",
+            )
+            .fetch_optional(&pool)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or((0, 0));
+
+            let (last_id, last_ts) = last_meta;
+            let due = last_ts == 0 || (now_sec - last_ts) >= (interval_hours * 3600);
+            if manual_trigger.is_none() && !due {
+                continue;
+            }
+
+            let Ok(accounts) = sqlx::query_as::<_, (String, i64)>(
+                "SELECT user_id, balance_micro_usd FROM credit_accounts WHERE balance_micro_usd > 0 ORDER BY user_id ASC",
+            )
+            .fetch_all(&pool)
+            .await
+            else {
+                continue;
+            };
+
+            let mut total_micro: i64 = 0;
+            let mut leaf_hashes: Vec<[u8; 32]> = Vec::with_capacity(accounts.len());
+            let mut leaf_docs: Vec<serde_json::Value> = Vec::with_capacity(accounts.len());
+
+            for (uid, bal) in &accounts {
+                total_micro = total_micro.saturating_add(*bal);
+                let preimage = format!("{}:{}", uid, bal);
+                let h = keccak256_bytes(preimage.as_bytes());
+                leaf_hashes.push(h);
+                leaf_docs.push(serde_json::json!({
+                    "userId": uid,
+                    "balanceMicroUsd": bal,
+                    "leaf": format!("0x{}", hex::encode(h)),
+                }));
+            }
+
+            let merkle_root = compute_merkle_root(&leaf_hashes);
+            let next_id = last_id + 1;
+            let user_count = accounts.len() as i32;
+            let leaves_json = serde_json::Value::Array(leaf_docs);
+
+            if let Err(e) = sqlx::query(
+                "INSERT INTO credit_snapshots (snapshot_id, merkle_root, total_credits_micro_usd, user_count, tx_hash, leaves, created_at) VALUES ($1, $2, $3, $4, NULL, $5, $6)",
+            )
+            .bind(next_id)
+            .bind(&merkle_root)
+            .bind(total_micro)
+            .bind(user_count)
+            .bind(&leaves_json)
+            .bind(now_sec)
+            .execute(&pool)
+            .await
+            {
+                warn!("⚠️ [db_worker] Failed to insert credit_snapshot #{}: {}", next_id, e);
+                continue;
+            }
+
+            if let Some(ref sc) = snapshots_coll {
+                let _ = sc
+                    .insert_one(doc! {
+                        "snapshotId": next_id,
+                        "merkleRoot": &merkle_root,
+                        "totalCreditsMicroUsd": total_micro,
+                        "userCount": user_count,
+                        "txHash": mongodb::bson::Bson::Null,
+                        "createdAt": now_sec,
+                    })
+                    .await;
+            }
+
+            // Enqueue COMMIT_SNAPSHOT to London `vault_relayer` on `APP_REDIS_URL`
+            let task = serde_json::json!({
+                "id": format!("snap_{}_{}", next_id, now_sec),
+                "taskType": "COMMIT_SNAPSHOT",
+                "payload": {
+                    "snapshotId": next_id,
+                    "merkleRoot": &merkle_root,
+                    "totalCreditsMicroUsd": total_micro.to_string(),
+                }
+            });
+            crate::wire::xadd_json(&mut app_conn, "stream:onchain:tasks", 10_000, &task.to_string()).await;
+
+            info!(
+                "🌳 [db_worker] Created Merkle Credit Snapshot #{} | users={} | total=${:.2} | root={}",
+                next_id,
+                user_count,
+                (total_micro as f64) / 1_000_000.0,
+                merkle_root
+            );
+        }
+    });
 }

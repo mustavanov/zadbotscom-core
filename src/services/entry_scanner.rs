@@ -356,22 +356,32 @@ async fn evaluate_armed_for_symbol(
                 }
             }
             if multi_entry_mode == MultiEntryMode::SingleEntry {
-                // Consume setup immediately so 1 Watch -> 1 Buy Signal
-                remove_armed_mem(&bot_id, sym, armed, armed_by_symbol);
-                let _: redis::RedisResult<()> = redis::cmd("HDEL")
-                    .arg(key_funnel_active(&bot_id))
-                    .arg(sym)
-                    .query_async(redis_conn)
-                    .await;
-                let trig_ev = serde_json::json!({
-                    "type": "SETUP_EXPIRED",
-                    "bot_id": &bot_id,
-                    "user_id": &binding.user_id,
-                    "symbol": sym,
-                    "reason": "TRIGGERED",
-                });
-                xadd_json(redis_conn, STREAM_DB_EVENTS, STREAM_DB_MAXLEN, &trig_ev.to_string()).await;
                 if let Some(first_sig) = signals.into_iter().next() {
+                    if crate::wire::is_exec_bot_at_capacity(
+                        redis_conn,
+                        &bot_id,
+                        sym,
+                        first_sig.merge_position,
+                    )
+                    .await
+                    {
+                        continue;
+                    }
+                    // Consume setup immediately so 1 Watch -> 1 Buy Signal
+                    remove_armed_mem(&bot_id, sym, armed, armed_by_symbol);
+                    let _: redis::RedisResult<()> = redis::cmd("HDEL")
+                        .arg(key_funnel_active(&bot_id))
+                        .arg(sym)
+                        .query_async(redis_conn)
+                        .await;
+                    let trig_ev = serde_json::json!({
+                        "type": "SETUP_EXPIRED",
+                        "bot_id": &bot_id,
+                        "user_id": &binding.user_id,
+                        "symbol": sym,
+                        "reason": "TRIGGERED",
+                    });
+                    xadd_json(redis_conn, STREAM_DB_EVENTS, STREAM_DB_MAXLEN, &trig_ev.to_string()).await;
                     let usage_ev = serde_json::json!({
                         "kind": "ENTRY_SIGNAL",
                         "idempotency_key": format!("entry:{}:{}", bot_id, first_sig.signal_id),
@@ -387,6 +397,16 @@ async fn evaluate_armed_for_symbol(
             } else {
                 // Multi-Entry / Grid / DCA mode: keep symbol armed until TTL expires
                 for sig in signals {
+                    if crate::wire::is_exec_bot_at_capacity(
+                        redis_conn,
+                        &bot_id,
+                        sym,
+                        sig.merge_position,
+                    )
+                    .await
+                    {
+                        continue;
+                    }
                     let usage_ev = serde_json::json!({
                         "kind": "ENTRY_SIGNAL",
                         "idempotency_key": format!("entry:{}:{}", bot_id, sig.signal_id),

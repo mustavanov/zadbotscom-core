@@ -1092,12 +1092,26 @@ async fn publish_signals(
             Err(e) => error!("❌ [scanner] Failed to bincode-encode signal: {}", e),
         }
 
+        let mut exec_routes_total: usize = 0;
+        let mut exec_routes_skipped_cap: usize = 0;
+        let mut non_exec_routes: usize = 0;
+        let mut billed_subscribers: std::collections::HashSet<String> = std::collections::HashSet::new();
+
         // Pre-compiled funnel routing drawn by `workflow_parser` (zero guessing!)
         if let Some(wf_routes) = routes.get(&sig.workflow_id) {
+            for r in wf_routes {
+                match r {
+                    WatcherRoute::ExecuteBot { .. } => exec_routes_total += 1,
+                    _ => non_exec_routes += 1,
+                }
+            }
             let now_ms = chrono::Utc::now().timestamp_millis();
             for route in wf_routes {
                 match route {
-                    WatcherRoute::FunnelSetup { bot_id, .. } => {
+                    WatcherRoute::FunnelSetup { bot_id, user_id, .. } => {
+                        if !user_id.trim().is_empty() {
+                            billed_subscribers.insert(user_id.clone());
+                        }
                         let armed = ArmedSetup {
                             v: WIRE_VERSION,
                             bot_id: bot_id.clone(),
@@ -1158,6 +1172,20 @@ async fn publish_signals(
                                 continue;
                             }
                         }
+                        if crate::wire::is_exec_bot_at_capacity(
+                            redis_conn,
+                            bot_id,
+                            &sig.symbol,
+                            sig.merge_position,
+                        )
+                        .await
+                        {
+                            exec_routes_skipped_cap += 1;
+                            continue;
+                        }
+                        if !user_id.trim().is_empty() {
+                            billed_subscribers.insert(user_id.clone());
+                        }
                         let intent = BotSignalIntent {
                             v: WIRE_VERSION,
                             intent_id: uuid::Uuid::new_v4().to_string(),
@@ -1196,6 +1224,12 @@ async fn publish_signals(
             }
         }
 
+        // Watcher Capacity Gate: if ALL attached routes are Execution bots and ALL are at capacity,
+        // skip persisting & billing (0 Credits charged). Signals-Only bots are never skipped.
+        if exec_routes_total > 0 && non_exec_routes == 0 && exec_routes_skipped_cap == exec_routes_total {
+            continue;
+        }
+
         // Durable async handoff to `db_worker` via Redis Stream for PostgreSQL `signals` persistence
         if let Ok(db_payload) = serde_json::to_string(&serde_json::json!({
             "type": "SIGNAL_EMITTED",
@@ -1204,8 +1238,25 @@ async fn publish_signals(
             xadd_json(redis_conn, STREAM_DB_EVENTS, STREAM_DB_MAXLEN, &db_payload).await;
         }
 
-        // Push raw usage event to dedicated `usage_tracker` service (single billing brain)
-        if !sig.owner_id.is_empty() {
+        // Push raw usage event(s) to dedicated `usage_tracker` service (single billing brain).
+        // For Marketplace (`mkt:`) watchers, bill each active subscriber `user_id` routed to this signal
+        // so PAYG buyer charges & builder royalty settlements fire accurately per buyer!
+        if sig.workflow_id.starts_with("mkt:") && !billed_subscribers.is_empty() {
+            for sub_uid in billed_subscribers {
+                if let Ok(usage_payload) = serde_json::to_string(&serde_json::json!({
+                    "kind": "WATCHER_SIGNAL",
+                    "idempotency_key": format!("sig:{}:{}", sig.signal_id, sub_uid),
+                    "user_id": &sub_uid,
+                    "workflow_id": &sig.workflow_id,
+                    "symbol": &sig.symbol,
+                    "side": &sig.side,
+                    "signal_id": &sig.signal_id,
+                    "ts": sig.emitted_at
+                })) {
+                    xadd_json(redis_conn, STREAM_USAGE_EVENTS, STREAM_USAGE_MAXLEN, &usage_payload).await;
+                }
+            }
+        } else if !sig.owner_id.is_empty() {
             if let Ok(usage_payload) = serde_json::to_string(&serde_json::json!({
                 "kind": "WATCHER_SIGNAL",
                 "idempotency_key": format!("sig:{}", sig.signal_id),

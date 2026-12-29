@@ -361,6 +361,8 @@ pub enum WatcherRoute {
     /// for the dedicated `entry_scanner`.
     FunnelSetup {
         bot_id: String,
+        #[serde(default)]
+        user_id: String,
         entry_workflow_id: String,
     },
     /// Final Watcher stage dispatches directly to `executor` via `zb:pub:exec:intents`.
@@ -677,4 +679,85 @@ pub async fn emit_insufficient_credits_log(
     }
     emit_bot_log(redis_conn, bot_id, stage, "WARN", symbol, msg).await;
     true
+}
+
+/// Watcher Capacity Gate: checks whether an Execution bot has maxed out its `max_open_trades`
+/// or exhausted its `max_capital_cap_usdt` in Redis so `scanner` / `entry_scanner` skip emitting
+/// & billing signals that `executor` would immediately discard.
+/// - Signals-Only bots (not present in `KEY_BOTS_EXEC`) always return `false`.
+/// - `merge_position == true` (DCA) on an already-open symbol is allowed if capital remains.
+pub async fn is_exec_bot_at_capacity(
+    redis_conn: &mut redis::aio::ConnectionManager,
+    bot_id: &str,
+    symbol: &str,
+    merge_position: bool,
+) -> bool {
+    if bot_id.trim().is_empty() {
+        return false;
+    }
+    let raw_exec: Option<Vec<u8>> = redis::cmd("HGET")
+        .arg(KEY_BOTS_EXEC)
+        .arg(bot_id)
+        .query_async(redis_conn)
+        .await
+        .ok()
+        .flatten();
+    let Some(bytes) = raw_exec else {
+        // Signals-Only bot (no execution workflow attached)
+        return false;
+    };
+    let Ok(bot) = decode_bin::<crate::workflow::exec_ir::CompiledBotExec>(&bytes) else {
+        return false;
+    };
+
+    // 1. Check remaining capital cap in `zb:bot:wallet:<bot_id>`
+    let wallet_raw: HashMap<String, String> = redis::cmd("HGETALL")
+        .arg(key_bot_wallet(bot_id))
+        .query_async(redis_conn)
+        .await
+        .unwrap_or_default();
+    let used_usdt: f64 = wallet_raw
+        .get("used_usdt")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0.0);
+    let reserved_usdt: f64 = wallet_raw
+        .get("reserved_usdt")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0.0);
+    let min_order = bot.base_trade_size_usdt.max(10.0);
+    if bot.max_capital_cap_usdt > 0.0
+        && (bot.max_capital_cap_usdt - used_usdt - reserved_usdt) < (min_order - 0.01)
+    {
+        return true;
+    }
+
+    // 2. Check max_open_trades in `zb:live:trades:<bot_id>`
+    if bot.max_open_trades > 0 {
+        let trades_raw: HashMap<String, Vec<u8>> = redis::cmd("HGETALL")
+            .arg(key_live_trades(bot_id))
+            .query_async(redis_conn)
+            .await
+            .unwrap_or_default();
+        let sym_up = symbol.to_uppercase();
+        let mut active_count: u32 = 0;
+        let mut has_open_for_symbol = false;
+        for b in trades_raw.values() {
+            if let Ok(t) = decode_bin::<LiveTrade>(b) {
+                if t.status == "OPEN" || t.status == "PENDING" {
+                    active_count += 1;
+                    if t.symbol.eq_ignore_ascii_case(&sym_up) {
+                        has_open_for_symbol = true;
+                    }
+                }
+            }
+        }
+        if merge_position && has_open_for_symbol {
+            return false;
+        }
+        if active_count >= bot.max_open_trades {
+            return true;
+        }
+    }
+
+    false
 }
