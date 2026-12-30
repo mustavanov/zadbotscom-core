@@ -501,17 +501,28 @@ async fn execute_command(
 
             let ts = synced_binance_ts_ms();
 
+            let is_limit_ioc = order_type.eq_ignore_ascii_case("LIMIT_IOC");
+            let is_limit_gtc = order_type.eq_ignore_ascii_case("LIMIT");
+            let wire_order_type = if is_limit_ioc || is_limit_gtc {
+                "LIMIT".to_string()
+            } else {
+                order_type.to_uppercase()
+            };
+
             let mut params = vec![
                 format!("symbol={}", pair),
                 format!("side={}", side.to_uppercase()),
-                format!("type={}", order_type.to_uppercase()),
+                format!("type={}", wire_order_type),
                 format!("newClientOrderId={}", client_order_id),
                 format!("recvWindow=5000"),
                 format!("timestamp={}", ts),
             ];
 
-            if order_type.eq_ignore_ascii_case("LIMIT") {
-                params.push("timeInForce=GTC".to_string());
+            if is_limit_ioc || is_limit_gtc {
+                params.push(format!(
+                    "timeInForce={}",
+                    if is_limit_ioc { "IOC" } else { "GTC" }
+                ));
                 if let Some(p) = price {
                     params.push(format!("price={}", format_step_str(p, tick_size)));
                 }

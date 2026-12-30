@@ -75,6 +75,36 @@ async fn compute_protected_market_buy_price(
     by_slip.max(by_tick)
 }
 
+/// Computes a slippage-protected marketable LIMIT SELL floor price:
+/// `min(bid - buffer_ticks * tick_size, bid * (1 - max_slippage_pct / 100))`.
+async fn compute_protected_sell_price(
+    symbol: &str,
+    bid_price: f64,
+    max_slippage_pct: f64,
+    buffer_ticks: u32,
+    redis_conn: &mut redis::aio::ConnectionManager,
+) -> f64 {
+    let pair = format!("{}USDT", symbol.to_uppercase().trim_end_matches("USDT"));
+    let tick_size = redis_conn
+        .hget::<_, _, Option<Vec<u8>>>(KEY_EXCHANGE_FILTERS_BINANCE, &pair)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|b| decode_bin::<SymbolFilter>(&b).ok())
+        .map(|f| f.tick_size)
+        .filter(|&t| t.is_finite() && t > 0.0)
+        .unwrap_or(0.0001);
+
+    let slip_pct = if max_slippage_pct.is_finite() && max_slippage_pct > 0.0 {
+        max_slippage_pct
+    } else {
+        0.0
+    };
+    let by_slip = bid_price * (1.0 - slip_pct / 100.0);
+    let by_ticks = bid_price - (tick_size * (buffer_ticks.max(1) as f64));
+    by_slip.min(by_ticks).max(tick_size)
+}
+
 /// Atomic per-bot wallet reservation Lua script:
 /// Checks:
 ///   1) bot used_usdt + reserved_usdt + size <= max_capital_cap_usdt
@@ -2005,6 +2035,38 @@ async fn check_open_trades_for_symbol(
                 )
                 .await;
 
+            let effective_exit_type = if dec.leg == "SL" && exit_plan.market_for_stop_loss {
+                crate::workflow::exec_ir::ExitOrderType::Market
+            } else {
+                exit_plan.exit_order_type
+            };
+
+            let (exit_order_type_str, exit_limit_price) = match effective_exit_type {
+                crate::workflow::exec_ir::ExitOrderType::Market => ("MARKET".to_string(), None),
+                crate::workflow::exec_ir::ExitOrderType::LimitIoc => {
+                    let floor_px = compute_protected_sell_price(
+                        &trade.symbol,
+                        snap.price,
+                        exit_plan.exit_max_slippage_pct,
+                        exit_plan.exit_buffer_ticks,
+                        redis_conn,
+                    )
+                    .await;
+                    ("LIMIT_IOC".to_string(), Some(floor_px))
+                }
+                crate::workflow::exec_ir::ExitOrderType::LimitGtc => {
+                    let floor_px = compute_protected_sell_price(
+                        &trade.symbol,
+                        snap.price,
+                        exit_plan.exit_max_slippage_pct,
+                        exit_plan.exit_buffer_ticks,
+                        redis_conn,
+                    )
+                    .await;
+                    ("LIMIT".to_string(), Some(floor_px))
+                }
+            };
+
             push_db_event(
                 redis_conn,
                 serde_json::json!({
@@ -2016,10 +2078,10 @@ async fn check_open_trades_for_symbol(
                     "exchange": trade.exchange,
                     "symbol": trade.symbol,
                     "side": "SELL",
-                    "order_type": "MARKET",
+                    "order_type": exit_order_type_str,
                     "leg": dec.leg,
                     "client_order_id": exit_cid,
-                    "price": snap.price,
+                    "price": exit_limit_price.unwrap_or(snap.price),
                     "qty": safe_qty,
                     "created_at": now_sec
                 }),
@@ -2035,20 +2097,60 @@ async fn check_open_trades_for_symbol(
                 exchange: trade.exchange.clone(),
                 symbol: trade.symbol.clone(),
                 side: "SELL".to_string(),
-                order_type: "MARKET".to_string(),
+                order_type: exit_order_type_str.clone(),
                 leg: dec.leg.clone(),
-                client_order_id: exit_cid,
+                client_order_id: exit_cid.clone(),
                 qty: Some(safe_qty),
                 quote_qty: None,
-                price: None,
+                price: exit_limit_price,
                 ts_ms: chrono::Utc::now().timestamp_millis(),
             };
             if let Ok(cbytes) = encode_bin(&cmd) {
                 xadd_bin(redis_conn, STREAM_TRANSPORTER_CMD, STREAM_EXEC_MAXLEN, &cbytes).await;
             }
+
+            // Auto-cancel resting LIMIT GTC exits after `exit_gtc_ttl_secs` so they never stay stuck
+            if effective_exit_type == crate::workflow::exec_ir::ExitOrderType::LimitGtc
+                && exit_plan.exit_gtc_ttl_secs > 0
+                && !trade.exchange.eq_ignore_ascii_case("demo")
+            {
+                let mut cancel_conn = redis_conn.clone();
+                let c_trade_id = trade.trade_id.clone();
+                let c_bot_id = trade.bot_id.clone();
+                let c_user_id = trade.user_id.clone();
+                let c_cred_id = trade.cred_id.clone();
+                let c_exchange = trade.exchange.clone();
+                let c_symbol = trade.symbol.clone();
+                let c_cid = exit_cid.clone();
+                let ttl_secs = exit_plan.exit_gtc_ttl_secs;
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(ttl_secs)).await;
+                    let still_open: Option<String> = cancel_conn
+                        .hget(KEY_CID_MAP, &c_cid)
+                        .await
+                        .ok()
+                        .flatten();
+                    if still_open.is_some() {
+                        let cancel_cmd = TransporterCommand::CancelOrder {
+                            v: WIRE_VERSION,
+                            trade_id: c_trade_id,
+                            bot_id: c_bot_id,
+                            user_id: c_user_id,
+                            cred_id: c_cred_id,
+                            exchange: c_exchange,
+                            symbol: c_symbol,
+                            client_order_id: c_cid,
+                        };
+                        if let Ok(cb) = encode_bin(&cancel_cmd) {
+                            xadd_bin(&mut cancel_conn, STREAM_TRANSPORTER_CMD, STREAM_EXEC_MAXLEN, &cb).await;
+                        }
+                    }
+                });
+            }
+
             info!(
-                "🚨 [executor] Exit triggered | bot={} | {} | {} | qty={:.6}",
-                bot_id, sym, dec.reason, safe_qty
+                "🚨 [executor] Exit triggered | bot={} | {} | {} | type={} | qty={:.6}",
+                bot_id, sym, dec.reason, exit_order_type_str, safe_qty
             );
             crate::wire::emit_bot_log(
                 redis_conn,
@@ -2868,6 +2970,11 @@ mod tests {
                 condition: TtlCondition::ExitIfUnderwater,
             }),
             smart_exit_slots: vec![],
+            exit_order_type: crate::workflow::exec_ir::ExitOrderType::LimitIoc,
+            exit_buffer_ticks: 3,
+            exit_max_slippage_pct: 0.5,
+            exit_gtc_ttl_secs: 30,
+            market_for_stop_loss: true,
         };
 
         // Price climbs to 102.5 (+2.5%) -> activates and locks floor at +1.0% (101.0)
