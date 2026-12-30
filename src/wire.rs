@@ -88,6 +88,10 @@ pub struct BillingConfig {
     #[serde(default)]
     pub entry_signal_cost_micro_usd: i64,
     #[serde(default)]
+    pub demo_signal_cost_micro_usd: i64,
+    #[serde(default)]
+    pub demo_entry_signal_cost_micro_usd: i64,
+    #[serde(default)]
     pub exec_fee_tiers: Vec<ExecFeeTier>,
     #[serde(default)]
     pub smart_setup_cost_micro_usd: i64,
@@ -710,7 +714,24 @@ pub async fn is_exec_bot_at_capacity(
         return false;
     };
 
-    // 1. Check remaining capital cap in `zb:bot:wallet:<bot_id>`
+    let sym_up = symbol.to_uppercase();
+
+    // 1. Check Execution workflow's Symbol Filter (never bill signals that Execution will ignore)
+    match &bot.execution.signal_trigger.symbols {
+        crate::workflow::exec_ir::ExecSymbolFilter::All => {}
+        crate::workflow::exec_ir::ExecSymbolFilter::AllowList(list) => {
+            if !list.iter().any(|s| s.eq_ignore_ascii_case(&sym_up)) {
+                return true;
+            }
+        }
+        crate::workflow::exec_ir::ExecSymbolFilter::BlackList(list) => {
+            if list.iter().any(|s| s.eq_ignore_ascii_case(&sym_up)) {
+                return true;
+            }
+        }
+    }
+
+    // 2. Check remaining capital cap in `zb:bot:wallet:<bot_id>`
     let wallet_raw: HashMap<String, String> = redis::cmd("HGETALL")
         .arg(key_bot_wallet(bot_id))
         .query_async(redis_conn)
@@ -725,38 +746,94 @@ pub async fn is_exec_bot_at_capacity(
         .and_then(|s| s.parse().ok())
         .unwrap_or(0.0);
     let min_order = bot.base_trade_size_usdt.max(10.0);
-    if bot.max_capital_cap_usdt > 0.0
-        && (bot.max_capital_cap_usdt - used_usdt - reserved_usdt) < (min_order - 0.01)
-    {
+    let rem_cap = if bot.max_capital_cap_usdt > 0.0 {
+        (bot.max_capital_cap_usdt - used_usdt - reserved_usdt).max(0.0)
+    } else {
+        f64::INFINITY
+    };
+    if bot.max_capital_cap_usdt > 0.0 && rem_cap < (min_order - 0.01) {
         return true;
     }
 
-    // 2. Check max_open_trades in `zb:live:trades:<bot_id>`
-    if bot.max_open_trades > 0 {
-        let trades_raw: HashMap<String, Vec<u8>> = redis::cmd("HGETALL")
-            .arg(key_live_trades(bot_id))
-            .query_async(redis_conn)
-            .await
-            .unwrap_or_default();
-        let sym_up = symbol.to_uppercase();
-        let mut active_count: u32 = 0;
-        let mut has_open_for_symbol = false;
-        for b in trades_raw.values() {
-            if let Ok(t) = decode_bin::<LiveTrade>(b) {
-                if t.status == "OPEN" || t.status == "PENDING" {
-                    active_count += 1;
-                    if t.symbol.eq_ignore_ascii_case(&sym_up) {
-                        has_open_for_symbol = true;
-                    }
+    // 3. Check synced exchange / Demo free USDT balance in `zb:acct:bal:<cred_id>`
+    if let Some(ref cid) = bot.cred_id {
+        if !cid.trim().is_empty() {
+            let free_usdt_opt: Option<String> = redis::cmd("HGET")
+                .arg(key_account_balance(cid))
+                .arg("USDT")
+                .query_async(redis_conn)
+                .await
+                .ok()
+                .flatten();
+            if let Some(free_usdt) = free_usdt_opt.and_then(|s| s.parse::<f64>().ok()) {
+                if free_usdt < (min_order - 0.01) {
+                    return true;
                 }
             }
         }
-        if merge_position && has_open_for_symbol {
-            return false;
+    }
+
+    // 4. Check global `max_open_trades` + per-token `max_concurrent_per_token` in `zb:live:trades:<bot_id>`
+    let trades_raw: HashMap<String, Vec<u8>> = redis::cmd("HGETALL")
+        .arg(key_live_trades(bot_id))
+        .query_async(redis_conn)
+        .await
+        .unwrap_or_default();
+    let mut active_count: u32 = 0;
+    let mut sym_active_count: u32 = 0;
+    for b in trades_raw.values() {
+        if let Ok(t) = decode_bin::<LiveTrade>(b) {
+            if t.status == "OPEN" || t.status == "PENDING" {
+                active_count += 1;
+                if t.symbol.eq_ignore_ascii_case(&sym_up) {
+                    sym_active_count += 1;
+                }
+            }
         }
-        if active_count >= bot.max_open_trades {
+    }
+
+    let is_dca_merge = merge_position && sym_active_count > 0;
+    if !is_dca_merge {
+        if bot.max_open_trades > 0 && active_count >= bot.max_open_trades {
             return true;
         }
+        let max_per_tok = bot.execution.entry.max_concurrent_per_token;
+        if max_per_tok > 0 && sym_active_count >= max_per_tok {
+            return true;
+        }
+    }
+
+    // 5. 3-second in-flight burst guard: prevents 30 symbols in the same second from slipping past
+    //    `max_open_trades` or `max_capital_cap_usdt` before `executor.rs` finishes reserving capital.
+    let slots_by_trades: i64 = if !is_dca_merge && bot.max_open_trades > 0 {
+        (bot.max_open_trades.saturating_sub(active_count)) as i64
+    } else {
+        100
+    };
+    let slots_by_cap: i64 = if bot.max_capital_cap_usdt > 0.0 && min_order > 0.0 {
+        (rem_cap / min_order).floor() as i64
+    } else {
+        100
+    };
+    let avail_slots = slots_by_trades.min(slots_by_cap).max(0);
+    if avail_slots <= 0 {
+        return true;
+    }
+    let burst_key = format!("zb:bot:inflight:{}", bot_id);
+    let inflight: i64 = redis::cmd("INCR")
+        .arg(&burst_key)
+        .query_async(redis_conn)
+        .await
+        .unwrap_or(1);
+    if inflight == 1 {
+        let _: redis::RedisResult<()> = redis::cmd("EXPIRE")
+            .arg(&burst_key)
+            .arg(3)
+            .query_async(redis_conn)
+            .await;
+    }
+    if inflight > avail_slots {
+        return true;
     }
 
     false

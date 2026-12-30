@@ -38,6 +38,8 @@ enum UsageEvent {
         side: String,
         #[serde(default)]
         signal_id: String,
+        #[serde(default)]
+        is_demo: bool,
         ts: i64,
     },
     #[serde(rename = "ENTRY_SIGNAL")]
@@ -51,6 +53,8 @@ enum UsageEvent {
         bot_id: String,
         workflow_id: String,
         symbol: String,
+        #[serde(default)]
+        is_demo: bool,
         ts: i64,
     },
     #[serde(rename = "TRADE_ENTRY_FILLED")]
@@ -65,6 +69,8 @@ enum UsageEvent {
         trade_id: String,
         symbol: String,
         notional_usdt: f64,
+        #[serde(default)]
+        is_demo: bool,
         ts: i64,
     },
     #[serde(rename = "DIRECT_LEDGER")]
@@ -217,18 +223,24 @@ async fn process_usage_event(
                 symbol,
                 side,
                 signal_id,
+                is_demo,
                 ts,
             } => {
                 let (resolved_builder, resolved_fee) =
                     resolve_payg_builder_meta(conn, &workflow_id, builder_id, builder_fee_micro_usd).await;
-                let plat = cfg.signal_cost_micro_usd.max(0);
+                let plat = if is_demo {
+                    cfg.demo_signal_cost_micro_usd.max(0)
+                } else {
+                    cfg.signal_cost_micro_usd.max(0)
+                };
                 let is_self_run = resolved_builder.as_deref() == Some(user_id.as_str());
-                let cfee = if is_self_run { 0 } else { clamp_builder_fee(resolved_fee, cfg) };
+                let cfee = if is_self_run || is_demo { 0 } else { clamp_builder_fee(resolved_fee, cfg) };
                 let total_debit = -(plat + cfee);
                 let m = serde_json::json!({
                     "symbol": symbol,
                     "side": side,
                     "signalId": signal_id,
+                    "isDemo": is_demo,
                     "platformMicroUsd": plat,
                     "builderFeeMicroUsd": cfee
                 });
@@ -252,18 +264,24 @@ async fn process_usage_event(
                 bot_id,
                 workflow_id,
                 symbol,
+                is_demo,
                 ts,
             } => {
                 let (resolved_builder, resolved_fee) =
                     resolve_payg_builder_meta(conn, &workflow_id, builder_id, builder_fee_micro_usd).await;
-                let plat = cfg.entry_signal_cost_micro_usd.max(0);
+                let plat = if is_demo {
+                    cfg.demo_entry_signal_cost_micro_usd.max(0)
+                } else {
+                    cfg.entry_signal_cost_micro_usd.max(0)
+                };
                 let is_self_run = resolved_builder.as_deref() == Some(user_id.as_str());
-                let cfee = if is_self_run { 0 } else { clamp_builder_fee(resolved_fee, cfg) };
+                let cfee = if is_self_run || is_demo { 0 } else { clamp_builder_fee(resolved_fee, cfg) };
                 let total_debit = -(plat + cfee);
                 let m = serde_json::json!({
                     "symbol": symbol,
                     "botId": bot_id,
                     "workflowId": workflow_id,
+                    "isDemo": is_demo,
                     "platformMicroUsd": plat,
                     "builderFeeMicroUsd": cfee
                 });
@@ -288,8 +306,13 @@ async fn process_usage_event(
                 trade_id,
                 symbol,
                 notional_usdt,
+                is_demo,
                 ts,
             } => {
+                // Execution is NEVER charged on Demo bots
+                if is_demo {
+                    return;
+                }
                 // Only ZADBOTS charges tiered % of trade size (uncapped); builders charge fixed credits per run
                 let exec_pct = cfg.resolve_exec_fee_pct(notional_usdt);
                 let plat = cfg.estimate_exec_cost_micro_usd(notional_usdt);

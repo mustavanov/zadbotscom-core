@@ -389,6 +389,7 @@ async fn evaluate_armed_for_symbol(
                         "bot_id": &bot_id,
                         "workflow_id": &binding.entry_workflow_id,
                         "symbol": sym,
+                        "is_demo": binding.exchange.eq_ignore_ascii_case("demo"),
                         "ts": now_sec
                     });
                     xadd_json(redis_conn, STREAM_USAGE_EVENTS, STREAM_USAGE_MAXLEN, &usage_ev.to_string()).await;
@@ -414,6 +415,7 @@ async fn evaluate_armed_for_symbol(
                         "bot_id": &bot_id,
                         "workflow_id": &binding.entry_workflow_id,
                         "symbol": sym,
+                        "is_demo": binding.exchange.eq_ignore_ascii_case("demo"),
                         "ts": now_sec
                     });
                     xadd_json(redis_conn, STREAM_USAGE_EVENTS, STREAM_USAGE_MAXLEN, &usage_ev.to_string()).await;

@@ -1095,7 +1095,10 @@ async fn publish_signals(
         let mut exec_routes_total: usize = 0;
         let mut exec_routes_skipped_cap: usize = 0;
         let mut non_exec_routes: usize = 0;
-        let mut billed_subscribers: std::collections::HashSet<String> = std::collections::HashSet::new();
+        // Maps subscriber user_id -> is_demo (true only if all routed bots for that user are Demo)
+        let mut billed_subscribers: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+        let mut any_demo_route = false;
+        let mut any_live_route = false;
 
         // Pre-compiled funnel routing drawn by `workflow_parser` (zero guessing!)
         if let Some(wf_routes) = routes.get(&sig.workflow_id) {
@@ -1109,8 +1112,13 @@ async fn publish_signals(
             for route in wf_routes {
                 match route {
                     WatcherRoute::FunnelSetup { bot_id, user_id, .. } => {
+                        let route_is_demo = sig.exchange.eq_ignore_ascii_case("demo");
+                        if route_is_demo { any_demo_route = true; } else { any_live_route = true; }
                         if !user_id.trim().is_empty() {
-                            billed_subscribers.insert(user_id.clone());
+                            billed_subscribers
+                                .entry(user_id.clone())
+                                .and_modify(|d| { if !route_is_demo { *d = false; } })
+                                .or_insert(route_is_demo);
                         }
                         let armed = ArmedSetup {
                             v: WIRE_VERSION,
@@ -1183,8 +1191,13 @@ async fn publish_signals(
                             exec_routes_skipped_cap += 1;
                             continue;
                         }
+                        let route_is_demo = exchange.eq_ignore_ascii_case("demo");
+                        if route_is_demo { any_demo_route = true; } else { any_live_route = true; }
                         if !user_id.trim().is_empty() {
-                            billed_subscribers.insert(user_id.clone());
+                            billed_subscribers
+                                .entry(user_id.clone())
+                                .and_modify(|d| { if !route_is_demo { *d = false; } })
+                                .or_insert(route_is_demo);
                         }
                         let intent = BotSignalIntent {
                             v: WIRE_VERSION,
@@ -1242,7 +1255,7 @@ async fn publish_signals(
         // For Marketplace (`mkt:`) watchers, bill each active subscriber `user_id` routed to this signal
         // so PAYG buyer charges & builder royalty settlements fire accurately per buyer!
         if sig.workflow_id.starts_with("mkt:") && !billed_subscribers.is_empty() {
-            for sub_uid in billed_subscribers {
+            for (sub_uid, sub_is_demo) in billed_subscribers {
                 if let Ok(usage_payload) = serde_json::to_string(&serde_json::json!({
                     "kind": "WATCHER_SIGNAL",
                     "idempotency_key": format!("sig:{}:{}", sig.signal_id, sub_uid),
@@ -1251,12 +1264,14 @@ async fn publish_signals(
                     "symbol": &sig.symbol,
                     "side": &sig.side,
                     "signal_id": &sig.signal_id,
+                    "is_demo": sub_is_demo,
                     "ts": sig.emitted_at
                 })) {
                     xadd_json(redis_conn, STREAM_USAGE_EVENTS, STREAM_USAGE_MAXLEN, &usage_payload).await;
                 }
             }
         } else if !sig.owner_id.is_empty() {
+            let owner_is_demo = any_demo_route && !any_live_route;
             if let Ok(usage_payload) = serde_json::to_string(&serde_json::json!({
                 "kind": "WATCHER_SIGNAL",
                 "idempotency_key": format!("sig:{}", sig.signal_id),
@@ -1265,6 +1280,7 @@ async fn publish_signals(
                 "symbol": &sig.symbol,
                 "side": &sig.side,
                 "signal_id": &sig.signal_id,
+                "is_demo": owner_is_demo,
                 "ts": sig.emitted_at
             })) {
                 xadd_json(redis_conn, STREAM_USAGE_EVENTS, STREAM_USAGE_MAXLEN, &usage_payload).await;

@@ -1243,18 +1243,21 @@ async fn handle_fill_event(
                     }),
                 )
                 .await;
-                // Emit raw usage event to dedicated `usage_tracker` service (% of trade notional; exits are ALWAYS free)
-                let usage_ev = serde_json::json!({
-                    "kind": "TRADE_ENTRY_FILLED",
-                    "idempotency_key": format!("trd:{}", trade.trade_id),
-                    "user_id": &trade.user_id,
-                    "bot_id": &trade.bot_id,
-                    "trade_id": &trade.trade_id,
-                    "symbol": &trade.symbol,
-                    "notional_usdt": trade.notional_usdt,
-                    "ts": trade.opened_at
-                });
-                xadd_json(redis_conn, STREAM_USAGE_EVENTS, STREAM_USAGE_MAXLEN, &usage_ev.to_string()).await;
+                // Emit raw usage event to dedicated `usage_tracker` service (% of trade notional; exits & Demo trades are ALWAYS free)
+                if !trade.exchange.eq_ignore_ascii_case("demo") {
+                    let usage_ev = serde_json::json!({
+                        "kind": "TRADE_ENTRY_FILLED",
+                        "idempotency_key": format!("trd:{}", trade.trade_id),
+                        "user_id": &trade.user_id,
+                        "bot_id": &trade.bot_id,
+                        "trade_id": &trade.trade_id,
+                        "symbol": &trade.symbol,
+                        "notional_usdt": trade.notional_usdt,
+                        "is_demo": false,
+                        "ts": trade.opened_at
+                    });
+                    xadd_json(redis_conn, STREAM_USAGE_EVENTS, STREAM_USAGE_MAXLEN, &usage_ev.to_string()).await;
+                }
                 let tp_summary = if trade.take_profits.is_empty() {
                     "none".to_string()
                 } else {
