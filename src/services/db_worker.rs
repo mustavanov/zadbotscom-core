@@ -1626,6 +1626,11 @@ pub async fn run() {
                                 });
                                 ws_hub.publish_to_user(&user_id, ws_msg.to_string());
 
+                                // Reset low-credit alert cooldown immediately on any credit top-up
+                                if delta_micro_usd > 0 {
+                                    tg_dispatcher.reset_low_credits(&user_id);
+                                }
+
                                 // Automatic Credit Refill trigger when a debit drops balance below user's threshold
                                 if delta_micro_usd < 0 {
                                     tg_dispatcher.check_low_credits(&user_id, new_bal);
@@ -2432,13 +2437,23 @@ fn spawn_credit_snapshot_worker(
         loop {
             tokio::time::sleep(Duration::from_secs(30)).await;
 
-            // Check manual trigger from Admin panel
-            let manual_trigger: Option<String> = redis::cmd("GETDEL")
+            // Check manual trigger from Admin panel (GET + DEL for universal Redis compatibility)
+            let manual_trigger: Option<String> = match redis::cmd("GET")
                 .arg("zb:credits:snapshot:trigger")
-                .query_async(&mut app_conn)
+                .query_async::<Option<String>>(&mut app_conn)
                 .await
-                .ok()
-                .flatten();
+            {
+                Ok(val) => {
+                    if val.is_some() {
+                        let _: redis::RedisResult<()> = redis::cmd("DEL")
+                            .arg("zb:credits:snapshot:trigger")
+                            .query_async(&mut app_conn)
+                            .await;
+                    }
+                    val
+                }
+                Err(_) => None,
+            };
 
             // Read Admin-configured schedule from `zb:billing:config`
             let mut enabled = true;
@@ -2604,16 +2619,50 @@ impl NotificationPublisher {
 
     fn check_low_credits(&self, user_id: &str, balance_micro_usd: i64) {
         let Some(mut conn) = self.conn.clone() else { return };
-        let payload = serde_json::json!({
-            "user_id": user_id,
-            "category": "lowCredits",
-            "balance_micro_usd": balance_micro_usd,
-            "dedup_key": format!("low_credit:{}", user_id),
-            "cooldown_secs": 12 * 3600,
-        })
-        .to_string();
+        let uid = user_id.to_string();
         tokio::spawn(async move {
+            // Fast Redis cache check: skip pushing to `stream:notifications` when balance is healthy
+            let cached_thr: Option<String> = redis::cmd("HGET")
+                .arg("zb:alerts:low_credit_thr")
+                .arg(&uid)
+                .query_async(&mut conn)
+                .await
+                .ok()
+                .flatten();
+            let threshold_credits: i64 = cached_thr
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(500);
+            let credits_rem = balance_micro_usd / 1000;
+            if threshold_credits <= 0 || credits_rem > threshold_credits {
+                return;
+            }
+            let dedup_key = if credits_rem <= 0 {
+                format!("zero_credit:{}", uid)
+            } else {
+                format!("low_credit:{}", uid)
+            };
+            let payload = serde_json::json!({
+                "user_id": uid,
+                "category": "lowCredits",
+                "balance_micro_usd": balance_micro_usd,
+                "dedup_key": dedup_key,
+                "cooldown_secs": 3600,
+            })
+            .to_string();
             crate::wire::xadd_json(&mut conn, "stream:notifications", 10_000, &payload).await;
+        });
+    }
+
+    fn reset_low_credits(&self, user_id: &str) {
+        let Some(mut conn) = self.conn.clone() else { return };
+        let k_low = format!("zb:notif:cd:tg:low_credit:{}", user_id);
+        let k_zero = format!("zb:notif:cd:tg:zero_credit:{}", user_id);
+        tokio::spawn(async move {
+            let _: redis::RedisResult<()> = redis::cmd("DEL")
+                .arg(&k_low)
+                .arg(&k_zero)
+                .query_async(&mut conn)
+                .await;
         });
     }
 }

@@ -4,11 +4,8 @@ use mongodb::{
     Client as MongoClient, Collection,
 };
 use serde::Deserialize;
-use std::collections::HashMap;
 use std::env;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
-use tokio::sync::Mutex;
+use std::time::Duration;
 use tracing::{error, info, warn};
 
 pub const STREAM_NOTIFICATIONS: &str = "stream:notifications";
@@ -75,7 +72,7 @@ async fn dispatch_telegram(
     bot_token: &str,
     user_doc: &Document,
     ev: &NotificationEvent,
-    cooldowns: &Arc<Mutex<HashMap<String, Instant>>>,
+    app_conn: &mut redis::aio::ConnectionManager,
 ) {
     let chat_id = user_doc
         .get_i64("telegramChatId")
@@ -85,6 +82,14 @@ async fn dispatch_telegram(
 
     // HARD RULE: Personal 1-on-1 DM only (never broadcast to groups or channels)
     if chat_id <= 0 {
+        if ev.category == "lowCredits" {
+            let _: redis::RedisResult<()> = redis::cmd("HSET")
+                .arg("zb:alerts:low_credit_thr")
+                .arg(&ev.user_id)
+                .arg(0)
+                .query_async(app_conn)
+                .await;
+        }
         return;
     }
 
@@ -95,13 +100,21 @@ async fn dispatch_telegram(
         if let Some(ad) = alerts_doc {
             if let Ok(enabled) = ad.get_bool(&ev.category) {
                 if !enabled {
+                    if ev.category == "lowCredits" {
+                        let _: redis::RedisResult<()> = redis::cmd("HSET")
+                            .arg("zb:alerts:low_credit_thr")
+                            .arg(&ev.user_id)
+                            .arg(0)
+                            .query_async(app_conn)
+                            .await;
+                    }
                     return;
                 }
             }
         }
     }
 
-    // Special handling for `lowCredits` dynamic threshold check
+    // Special handling for `lowCredits` dynamic threshold check + Redis cache self-heal
     let mut final_html = ev.html.clone();
     if ev.category == "lowCredits" {
         let Some(bal_micro) = ev.balance_micro_usd else { return };
@@ -115,29 +128,44 @@ async fn dispatch_telegram(
             })
             .unwrap_or(500)
             .max(0);
+        let _: redis::RedisResult<()> = redis::cmd("HSET")
+            .arg("zb:alerts:low_credit_thr")
+            .arg(&ev.user_id)
+            .arg(threshold_credits)
+            .query_async(app_conn)
+            .await;
         if threshold_credits <= 0 || credits_rem > threshold_credits {
             return;
         }
         if final_html.is_empty() {
-            final_html = format!(
-                "⚡ <b>Low Credits Alert</b>\n\nYour ZADBOTS balance is down to <b>{} Credits</b> (below your {} Credit threshold).\nTop up in <b>Billing</b> so your automated bots keep running uninterrupted.",
-                credits_rem.max(0),
-                threshold_credits
-            );
+            if credits_rem <= 0 {
+                final_html = "🚨 <b>Credits Depleted (0 Credits)</b>\n\nYour ZADBOTS Credit balance has reached <b>0</b>. Automated workflows may pause until you top up in <b>Billing</b>.".to_string();
+            } else {
+                final_html = format!(
+                    "⚡ <b>Low Credits Alert</b>\n\nYour ZADBOTS balance is down to <b>{} Credits</b> (below your {} Credit threshold).\nTop up in <b>Billing</b> so your automated bots keep running uninterrupted.",
+                    credits_rem,
+                    threshold_credits
+                );
+            }
         }
     }
 
-    // Per-channel dedup / cooldown check
+    // Per-channel Redis cooldown / dedup check (survives restarts & resets on credit top-up)
     if let Some(ref key) = ev.dedup_key {
-        let full_key = format!("tg:{}", key);
+        let cd_key = format!("zb:notif:cd:tg:{}", key);
         let cd = if ev.cooldown_secs > 0 { ev.cooldown_secs } else { 60 };
-        let mut guard = cooldowns.lock().await;
-        if let Some(prev) = guard.get(&full_key) {
-            if prev.elapsed() < Duration::from_secs(cd) {
-                return;
-            }
+        let acquired: Option<String> = redis::cmd("SET")
+            .arg(&cd_key)
+            .arg("1")
+            .arg("EX")
+            .arg(cd)
+            .arg("NX")
+            .query_async(app_conn)
+            .await
+            .unwrap_or(Some("OK".to_string()));
+        if acquired.is_none() {
+            return;
         }
-        guard.insert(full_key, Instant::now());
     }
 
     if final_html.trim().is_empty() {
@@ -185,8 +213,9 @@ async fn dispatch_telegram(
     }
 }
 
-/// Optional local-dev Telegram long-poller (`TELEGRAM_USE_POLLING=1`) so 1-click `/start <token>`
-/// works on localhost without ngrok or a public webhook URL.
+/// Always-on 1-connection Telegram `getUpdates` long-poller (personal DM only).
+/// Automatically clears any previous webhook via `deleteWebhook` on boot so zero public
+/// webhook endpoint or middleware exception is required in dev or production.
 fn spawn_telegram_local_poller(
     bot_token: String,
     users_coll: Collection<Document>,
@@ -196,7 +225,12 @@ fn spawn_telegram_local_poller(
         let http = reqwest::Client::new();
         let Ok(client) = redis::Client::open(app_redis_url.as_str()) else { return };
         let Ok(mut conn) = client.get_connection_manager().await else { return };
-        info!("🔄 [notifications_worker] Telegram local long-polling enabled (`TELEGRAM_USE_POLLING=1`)");
+
+        // Ensure no stale webhook blocks `getUpdates` (409 Conflict)
+        let del_url = format!("https://api.telegram.org/bot{}/deleteWebhook", bot_token);
+        let _ = http.get(&del_url).timeout(Duration::from_secs(8)).send().await;
+
+        info!("🔄 [notifications_worker] Telegram 1-connection long-poller active (no webhook required)");
 
         let mut offset: i64 = 0;
         loop {
@@ -255,12 +289,24 @@ fn spawn_telegram_local_poller(
                     if token.is_empty() {
                         continue;
                     }
-                    let user_id: Option<String> = redis::cmd("GETDEL")
-                        .arg(format!("tg:link:{}", token))
-                        .query_async(&mut conn)
+                    let key = format!("tg:link:{}", token);
+                    let user_id: Option<String> = match redis::cmd("GET")
+                        .arg(&key)
+                        .query_async::<Option<String>>(&mut conn)
                         .await
-                        .ok()
-                        .flatten();
+                    {
+                        Ok(val) => {
+                            if val.is_some() {
+                                let _: redis::RedisResult<()> =
+                                    redis::cmd("DEL").arg(&key).query_async(&mut conn).await;
+                            }
+                            val
+                        }
+                        Err(e) => {
+                            warn!("⚠️ [notifications_worker] Redis GET {} failed: {}", key, e);
+                            None
+                        }
+                    };
                     let send_url = format!("https://api.telegram.org/bot{}/sendMessage", bot_token);
                     if let Some(uid) = user_id {
                         let now_sec = chrono::Utc::now().timestamp();
@@ -280,6 +326,12 @@ fn spawn_telegram_local_poller(
                                         "telegramConnectedAt": now_sec,
                                     } },
                                 )
+                                .await;
+                            // Clear cached 0 threshold so low-credit alerts activate right away
+                            let _: redis::RedisResult<()> = redis::cmd("HDEL")
+                                .arg("zb:alerts:low_credit_thr")
+                                .arg(&uid)
+                                .query_async(&mut conn)
                                 .await;
                             let _ = http
                                 .post(&send_url)
@@ -339,9 +391,7 @@ pub async fn run() {
         .filter(|s| !s.is_empty());
 
     if let (Some(tok), Some(u_coll)) = (&bot_token, &users_coll) {
-        if env::var("TELEGRAM_USE_POLLING").unwrap_or_default() == "1" {
-            spawn_telegram_local_poller(tok.clone(), u_coll.clone(), app_redis_url.clone());
-        }
+        spawn_telegram_local_poller(tok.clone(), u_coll.clone(), app_redis_url.clone());
     }
 
     info!(
@@ -359,7 +409,6 @@ pub async fn run() {
     xgroup_ensure(&mut conn, STREAM_NOTIFICATIONS, GROUP_NOTIFICATIONS).await;
 
     let http = reqwest::Client::new();
-    let cooldowns: Arc<Mutex<HashMap<String, Instant>>> = Arc::new(Mutex::new(HashMap::new()));
     let consumer = "notifications_worker_1";
     let mut draining_pending = true;
 
@@ -387,14 +436,14 @@ pub async fn run() {
                                 let u_coll = u_coll.clone();
                                 let http = http.clone();
                                 let tok = bot_token.clone();
-                                let cds = cooldowns.clone();
+                                let mut app_c = conn.clone();
                                 tokio::spawn(async move {
                                     let Some(user_doc) = fetch_user_doc(&u_coll, &ev.user_id).await else {
                                         return;
                                     };
                                     // Plug-in Channel Fan-Out (add Email, Discord, WebPush, Webhook here)
                                     if let Some(ref t) = tok {
-                                        dispatch_telegram(&http, t, &user_doc, &ev, &cds).await;
+                                        dispatch_telegram(&http, t, &user_doc, &ev, &mut app_c).await;
                                     }
                                 });
                             }
