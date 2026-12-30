@@ -2109,10 +2109,9 @@ async fn check_open_trades_for_symbol(
                 xadd_bin(redis_conn, STREAM_TRANSPORTER_CMD, STREAM_EXEC_MAXLEN, &cbytes).await;
             }
 
-            // Auto-cancel resting LIMIT GTC exits after `exit_gtc_ttl_secs` so they never stay stuck
+            // Auto-cancel resting LIMIT GTC exits after `exit_gtc_ttl_secs` so they never stay stuck (Live & Demo)
             if effective_exit_type == crate::workflow::exec_ir::ExitOrderType::LimitGtc
                 && exit_plan.exit_gtc_ttl_secs > 0
-                && !trade.exchange.eq_ignore_ascii_case("demo")
             {
                 let mut cancel_conn = redis_conn.clone();
                 let c_trade_id = trade.trade_id.clone();

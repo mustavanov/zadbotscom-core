@@ -204,21 +204,68 @@ async fn publish_sync_reject(
     }
 }
 
-async fn execute_demo_order(
+async fn publish_demo_terminal_status(
     redis_conn: &mut redis::aio::ConnectionManager,
     cred_id: &str,
-    user_id: &str,
     symbol: &str,
-    side: &str,
     client_order_id: &str,
+    side: &str,
+    status: &str,
+    msg: String,
+) {
+    let ev = FillEvent {
+        v: WIRE_VERSION,
+        cred_id: cred_id.to_string(),
+        exchange: "demo".to_string(),
+        symbol: symbol.to_string(),
+        client_order_id: client_order_id.to_string(),
+        exchange_order_id: String::new(),
+        side: side.to_string(),
+        status: status.to_string(),
+        executed_price: 0.0,
+        gross_qty: 0.0,
+        net_qty: 0.0,
+        fee_usdt: 0.0,
+        error_msg: Some(msg),
+        ts_ms: chrono::Utc::now().timestamp_millis(),
+    };
+    if let Ok(bytes) = encode_bin(&ev) {
+        xadd_bin(redis_conn, STREAM_EXEC_FILLS, STREAM_EXEC_MAXLEN, &bytes).await;
+    }
+    if let Ok(db_ev) = serde_json::to_string(&serde_json::json!({
+        "type": "ORDER_UPDATED",
+        "client_order_id": client_order_id,
+        "exchange_order_id": "",
+        "status": status,
+        "executed_qty": 0.0,
+        "avg_price": 0.0,
+        "fee_usdt": 0.0,
+        "updated_at": chrono::Utc::now().timestamp()
+    })) {
+        xadd_json(redis_conn, STREAM_DB_EVENTS, STREAM_DB_MAXLEN, &db_ev).await;
+    }
+}
+
+#[derive(Debug, Clone)]
+struct DemoRestingOrder {
+    cred_id: String,
+    user_id: String,
+    symbol: String,
+    side: String,
+    client_order_id: String,
     qty: Option<f64>,
     quote_qty: Option<f64>,
-    limit_price: Option<f64>,
-) {
+    limit_price: f64,
+}
+
+type DemoOrderBook = Arc<DashMap<String, DemoRestingOrder>>;
+
+async fn fetch_live_binance_tick(
+    redis_conn: &mut redis::aio::ConnectionManager,
+    symbol: &str,
+) -> Option<PriceTick> {
     let pair = format!("{}USDT", symbol.to_uppercase().trim_end_matches("USDT"));
     let base_asset = pair.trim_end_matches("USDT").to_string();
-
-    // 1. Resolve live Binance price from Redis (`watcher_binance` keys by base symbol e.g. `ETH`, fallback `ETHUSDT`)
     let mut tick: Option<PriceTick> = redis_conn
         .get::<_, Option<Vec<u8>>>(key_price("binance", &base_asset))
         .await
@@ -233,8 +280,33 @@ async fn execute_demo_order(
             .flatten()
             .and_then(|b| decode_bin::<PriceTick>(&b).ok());
     }
+    tick
+}
 
-    let raw_price = if side.eq_ignore_ascii_case("BUY") {
+async fn execute_demo_order(
+    redis_conn: &mut redis::aio::ConnectionManager,
+    demo_book: &DemoOrderBook,
+    cred_id: &str,
+    user_id: &str,
+    symbol: &str,
+    side: &str,
+    order_type: &str,
+    client_order_id: &str,
+    qty: Option<f64>,
+    quote_qty: Option<f64>,
+    limit_price: Option<f64>,
+    forced_fill_price: Option<f64>,
+) {
+    let pair = format!("{}USDT", symbol.to_uppercase().trim_end_matches("USDT"));
+    let base_asset = pair.trim_end_matches("USDT").to_string();
+
+    // 1. Resolve live Binance price from Redis (`watcher_binance` keys by base symbol e.g. `ETH`, fallback `ETHUSDT`)
+    let tick = fetch_live_binance_tick(redis_conn, symbol).await;
+    let is_buy = side.eq_ignore_ascii_case("BUY");
+
+    let raw_price = if let Some(fp) = forced_fill_price {
+        fp
+    } else if is_buy {
         tick.as_ref()
             .map(|t| if t.ask > 0.0 { t.ask } else { t.bid })
             .or(limit_price)
@@ -260,10 +332,66 @@ async fn execute_demo_order(
         return;
     }
 
-    // Realistic 0.05% slippage + 0.10% fee
-    let slippage = 0.0005;
-    let fee_rate = 0.001;
-    let exec_price = if side.eq_ignore_ascii_case("BUY") {
+    // 2. Order-type semantics in Demo mode (MARKET vs LIMIT_IOC vs resting LIMIT GTC)
+    let slippage = 0.0005; // 0.05% realistic taker slippage
+    let fee_rate = 0.001;  // 0.10% Spot fee
+    let exec_price = if let Some(fp) = forced_fill_price {
+        fp
+    } else if order_type.eq_ignore_ascii_case("LIMIT_IOC") {
+        let candidate = if is_buy {
+            raw_price * (1.0 + slippage)
+        } else {
+            raw_price * (1.0 - slippage)
+        };
+        if let Some(lp) = limit_price.filter(|v| v.is_finite() && *v > 0.0) {
+            if (is_buy && candidate > lp) || (!is_buy && candidate < lp) {
+                info!(
+                    "🧪 [transporter:demo] LIMIT_IOC {} {} EXPIRED (mkt={:.6} vs limit={:.6}) | cid={}",
+                    side, pair, candidate, lp, client_order_id
+                );
+                publish_demo_terminal_status(
+                    redis_conn,
+                    cred_id,
+                    symbol,
+                    client_order_id,
+                    side,
+                    "EXPIRED",
+                    format!("Demo LIMIT_IOC expired (price {:.6} beyond limit {:.6})", candidate, lp),
+                )
+                .await;
+                return;
+            }
+        }
+        candidate
+    } else if order_type.eq_ignore_ascii_case("LIMIT") {
+        if let Some(lp) = limit_price.filter(|v| v.is_finite() && *v > 0.0) {
+            let marketable = if is_buy { raw_price <= lp } else { raw_price >= lp };
+            if !marketable {
+                // Rest in virtual Demo orderbook until live Binance price touches `lp` or CancelOrder arrives
+                demo_book.insert(
+                    client_order_id.to_string(),
+                    DemoRestingOrder {
+                        cred_id: cred_id.to_string(),
+                        user_id: user_id.to_string(),
+                        symbol: symbol.to_string(),
+                        side: side.to_string(),
+                        client_order_id: client_order_id.to_string(),
+                        qty,
+                        quote_qty,
+                        limit_price: lp,
+                    },
+                );
+                info!(
+                    "🧪 [transporter:demo] Resting LIMIT GTC {} {} @ {:.6} (live={:.6}) | cid={}",
+                    side, pair, lp, raw_price, client_order_id
+                );
+                return;
+            }
+            raw_price
+        } else {
+            raw_price
+        }
+    } else if is_buy {
         raw_price * (1.0 + slippage)
     } else {
         raw_price * (1.0 - slippage)
@@ -418,6 +546,7 @@ async fn execute_command(
     cmd: TransporterCommand,
     egress: Arc<EgressPool>,
     cred_cache: Arc<DashMap<String, DecryptedCred>>,
+    demo_book: DemoOrderBook,
     mut redis_conn: redis::aio::ConnectionManager,
 ) {
     match cmd {
@@ -464,14 +593,17 @@ async fn execute_command(
             if exchange.eq_ignore_ascii_case("demo") {
                 execute_demo_order(
                     &mut redis_conn,
+                    &demo_book,
                     &cred_id,
                     &user_id,
                     &symbol,
                     &side,
+                    &order_type,
                     &client_order_id,
                     qty,
                     quote_qty,
                     price,
+                    None,
                 )
                 .await;
                 return;
@@ -766,10 +898,30 @@ async fn execute_command(
         }
         TransporterCommand::CancelOrder {
             cred_id,
+            exchange,
             symbol,
             client_order_id,
             ..
         } => {
+            if exchange.eq_ignore_ascii_case("demo") {
+                if let Some((_, resting)) = demo_book.remove(&client_order_id) {
+                    info!(
+                        "🧪 [transporter:demo] Canceled resting LIMIT GTC {} {} | cid={}",
+                        resting.side, resting.symbol, client_order_id
+                    );
+                    publish_demo_terminal_status(
+                        &mut redis_conn,
+                        &resting.cred_id,
+                        &resting.symbol,
+                        &client_order_id,
+                        &resting.side,
+                        "CANCELED",
+                        "Demo resting LIMIT GTC canceled".to_string(),
+                    )
+                    .await;
+                }
+                return;
+            }
             if let Ok(cred) = resolve_cred(&cred_id, &cred_cache, &mut redis_conn).await {
                 let pair = format!("{}USDT", symbol.to_uppercase().trim_end_matches("USDT"));
                 let ts = SystemTime::now()
@@ -821,11 +973,68 @@ pub async fn run() {
     });
 
     // Background queue drainer (`zb:queue:transporter`) using its own dedicated Redis connection
+    let demo_book: DemoOrderBook = Arc::new(DashMap::new());
+
+    // 500ms virtual Demo resting LIMIT GTC orderbook matcher
+    {
+        let db_match = demo_book.clone();
+        let mut match_conn = cmd_conn.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                if db_match.is_empty() {
+                    continue;
+                }
+                let snapshot: Vec<DemoRestingOrder> =
+                    db_match.iter().map(|e| e.value().clone()).collect();
+                for ord in snapshot {
+                    let Some(tick) = fetch_live_binance_tick(&mut match_conn, &ord.symbol).await else {
+                        continue;
+                    };
+                    let is_buy = ord.side.eq_ignore_ascii_case("BUY");
+                    let px = if is_buy {
+                        if tick.ask > 0.0 { tick.ask } else { tick.bid }
+                    } else if tick.bid > 0.0 {
+                        tick.bid
+                    } else {
+                        tick.ask
+                    };
+                    if px <= 0.0 {
+                        continue;
+                    }
+                    let hit = if is_buy {
+                        px <= ord.limit_price
+                    } else {
+                        px >= ord.limit_price
+                    };
+                    if hit && db_match.remove(&ord.client_order_id).is_some() {
+                        execute_demo_order(
+                            &mut match_conn,
+                            &db_match,
+                            &ord.cred_id,
+                            &ord.user_id,
+                            &ord.symbol,
+                            &ord.side,
+                            "LIMIT",
+                            &ord.client_order_id,
+                            ord.qty,
+                            ord.quote_qty,
+                            Some(ord.limit_price),
+                            Some(ord.limit_price),
+                        )
+                        .await;
+                    }
+                }
+            }
+        });
+    }
+
     {
         let q_client = client.clone();
         let nonblock_q = cmd_conn.clone();
         let egress_q = egress.clone();
         let cache_q = cred_cache.clone();
+        let demo_q = demo_book.clone();
         tokio::spawn(async move {
             let Ok(mut q_conn) = q_client.get_connection_manager().await else {
                 return;
@@ -842,8 +1051,9 @@ pub async fn run() {
                         let c_conn = nonblock_q.clone();
                         let eg = egress_q.clone();
                         let cc = cache_q.clone();
+                        let db = demo_q.clone();
                         tokio::spawn(async move {
-                            execute_command(cmd, eg, cc, c_conn).await;
+                            execute_command(cmd, eg, cc, db, c_conn).await;
                         });
                     }
                 }
@@ -858,6 +1068,7 @@ pub async fn run() {
         let nonblock_conn = cmd_conn.clone();
         let egress_s = egress.clone();
         let cache_s = cred_cache.clone();
+        let demo_s = demo_book.clone();
         tokio::spawn(async move {
             const GRP: &str = "transporters";
             const CONSUMER: &str = "transporter_1";
@@ -896,8 +1107,9 @@ pub async fn run() {
                                 let mut ack_conn = nonblock_conn.clone();
                                 let eg = egress_s.clone();
                                 let cc = cache_s.clone();
+                                let db = demo_s.clone();
                                 tokio::spawn(async move {
-                                    execute_command(cmd, eg, cc, c_conn).await;
+                                    execute_command(cmd, eg, cc, db, c_conn).await;
                                     xack_ids(&mut ack_conn, STREAM_TRANSPORTER_CMD, GRP, &[entry_id]).await;
                                 });
                             } else {
