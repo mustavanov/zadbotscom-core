@@ -2358,13 +2358,40 @@ async fn handle_force_close(
         .ok()
         .flatten();
     let Some(bytes) = raw else {
-        warn!("⚠️ [executor] Force-close ignored: live trade {}:{} not found in Redis", bot_id, trade_id);
+        warn!(
+            "⚠️ [executor] Force-close: live trade {}:{} not found in Redis — reconciling Postgres row as CLOSED",
+            bot_id, trade_id
+        );
+        push_db_event(
+            redis_conn,
+            serde_json::json!({
+                "type": "TRADE_CLOSED",
+                "trade_id": trade_id,
+                "bot_id": bot_id,
+                "exit_price": 0.0,
+                "realized_pnl_usdt": 0.0,
+                "realized_pnl_pct": 0.0,
+                "fee_usdt": 0.0,
+                "exit_reason": "MANUAL_RECONCILED",
+                "closed_at": chrono::Utc::now().timestamp()
+            }),
+        )
+        .await;
         return;
     };
     let Ok(mut trade) = decode_bin::<LiveTrade>(&bytes) else {
+        warn!(
+            "⚠️ [executor] Force-close ignored: failed to decode LiveTrade {}:{}",
+            bot_id, trade_id
+        );
         return;
     };
-    if trade.status != "OPEN" || trade.remaining_qty <= 0.0 {
+    // Allow Force-Close on both OPEN and stuck CLOSING trades (30s close_lock still prevents double-sells)
+    if (trade.status != "OPEN" && trade.status != "CLOSING") || trade.remaining_qty <= 0.0 {
+        warn!(
+            "⚠️ [executor] Force-close ignored for {}:{} (status={}, rem_qty={:.6})",
+            bot_id, trade_id, trade.status, trade.remaining_qty
+        );
         return;
     }
 
@@ -2379,6 +2406,10 @@ async fn handle_force_close(
         .ok()
         .flatten();
     if acquired.is_none() {
+        warn!(
+            "⚠️ [executor] Force-close skipped for {}:{} — 30s close_lock already active",
+            bot_id, trade_id
+        );
         return;
     }
 
