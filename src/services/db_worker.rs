@@ -1144,12 +1144,47 @@ pub async fn run() {
                         status,
                         reason,
                     }) => {
+                        let now_sec = chrono::Utc::now().timestamp();
+                        if reason.starts_with("GLOBAL_STOP_LOSS") {
+                            if let Some(pool) = &pg_pool {
+                                if let Ok(bid_uuid) = Uuid::parse_str(&bot_id) {
+                                    let _ = sqlx::query(
+                                        "UPDATE bots SET status = $1, updated_at = $2 WHERE id = $3",
+                                    )
+                                    .bind(&status)
+                                    .bind(now_sec)
+                                    .bind(bid_uuid)
+                                    .execute(pool)
+                                    .await;
+                                }
+                            }
+                            let _: redis::RedisResult<()> = redis::cmd("PUBLISH")
+                                .arg(crate::wire::CH_WORKFLOWS_UPDATED)
+                                .arg("*")
+                                .query_async(&mut conn)
+                                .await;
+                            let parts: Vec<&str> = reason.split(':').collect();
+                            let pnl_str = parts.get(1).copied().unwrap_or("0");
+                            let lim_str = parts.get(2).copied().unwrap_or("0");
+                            let mode_str = parts.get(3).copied().unwrap_or("PAUSE_ONLY");
+                            tg_dispatcher.notify(
+                                &user_id,
+                                "botAlerts",
+                                Some(&format!("global_sl:{}", bot_id)),
+                                60,
+                                format!(
+                                    "🛑 <b>Global Stop-Loss Triggered</b>\n\nBot: <code>{}</code>\nNet PnL: <b>${} USDT</b> (Limit: -${} USDT)\nAction: <b>{}</b>\n\nBot has been paused automatically.",
+                                    bot_id, pnl_str, lim_str,
+                                    if mode_str == "CLOSE_AND_PAUSE" { "Emergency Close All & Pause" } else { "Paused New Buys" }
+                                ),
+                            );
+                        }
                         let ws_msg = serde_json::json!({
                             "type": "BOT_STATUS_CHANGED",
                             "botId": bot_id,
                             "status": status,
                             "reason": reason,
-                            "ts": chrono::Utc::now().timestamp(),
+                            "ts": now_sec,
                         });
                         ws_hub.publish_to_user(&user_id, ws_msg.to_string());
                     }

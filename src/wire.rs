@@ -395,6 +395,7 @@ pub struct ArmedSetup {
 
 /// Active bot entry-stage binding written by `workflow_parser` into `zb:bots:entry` (`field = bot_id`).
 /// Covers BOTH 3-stage bots (`Setup -> Entry -> Execution`) and 2-stage Signals-Only bots (`Setup -> Entry`).
+/// Supports up to 5 Setup Watchers and up to 3 Entry Watchers per bot.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EntryBotBinding {
     pub bot_id: String,
@@ -402,8 +403,24 @@ pub struct EntryBotBinding {
     pub exchange: String,
     pub setup_workflow_id: String,
     pub entry_workflow_id: String,
+    #[serde(default)]
+    pub setup_workflow_ids: Vec<String>,
+    #[serde(default)]
+    pub entry_workflow_ids: Vec<String>,
     pub has_execution: bool,
     pub setup_ttl_secs: i64,
+}
+
+impl EntryBotBinding {
+    pub fn all_entry_workflow_ids(&self) -> Vec<String> {
+        if !self.entry_workflow_ids.is_empty() {
+            self.entry_workflow_ids.clone()
+        } else if !self.entry_workflow_id.trim().is_empty() {
+            vec![self.entry_workflow_id.clone()]
+        } else {
+            Vec::new()
+        }
+    }
 }
 
 /// Signal-backed execution trigger dispatched from `scanner` to `executor` on `zb:pub:exec:intents`.
@@ -709,6 +726,13 @@ pub async fn is_exec_bot_at_capacity(
     let Ok(bot) = decode_bin::<crate::workflow::exec_ir::CompiledBotExec>(&bytes) else {
         return false;
     };
+
+    // 0. Check optional Bot Trading Schedule (skip emitting & billing signals outside active hours)
+    if let Some(ref sched) = bot.schedule {
+        if !sched.is_within_now_utc() {
+            return true;
+        }
+    }
 
     let sym_up = symbol.to_uppercase();
 

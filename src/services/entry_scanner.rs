@@ -232,25 +232,24 @@ async fn evaluate_armed_for_symbol(
             continue;
         };
 
-        let Some(wf) = entry_wfs.get(&binding.entry_workflow_id) else {
-            continue;
-        };
-        if !wf.symbols.matches(sym) {
+        let entry_wf_ids = binding.all_entry_workflow_ids();
+        if entry_wf_ids.is_empty() {
             continue;
         }
 
-        // Per-template Watch Expiry TTL & Multi-Entry Mode from `WatchSignalTrigger`
-        let (effective_ttl_secs, multi_entry_mode) = match &wf.trigger {
-            CompiledTrigger::WatchSignal {
-                ttl_secs,
-                multi_entry_mode,
-                ..
-            } => (*ttl_secs, *multi_entry_mode),
-            _ => (binding.setup_ttl_secs, MultiEntryMode::SingleEntry),
-        };
-
-        // Expire stale setups automatically
-        if now_ms - setup.armed_at_ms > effective_ttl_secs * 1000 {
+        // Compute the longest Watch Expiry TTL across attached Entry Watchers so we don't expire
+        // an armed setup before all attached Entry Watchers have had their full window.
+        let mut max_ttl_secs = binding.setup_ttl_secs;
+        for ewf_id in &entry_wf_ids {
+            if let Some(wf) = entry_wfs.get(ewf_id) {
+                if let CompiledTrigger::WatchSignal { ttl_secs, .. } = &wf.trigger {
+                    if *ttl_secs > max_ttl_secs {
+                        max_ttl_secs = *ttl_secs;
+                    }
+                }
+            }
+        }
+        if now_ms - setup.armed_at_ms > max_ttl_secs * 1000 {
             remove_armed_mem(&bot_id, sym, armed, armed_by_symbol);
             let _: redis::RedisResult<()> = redis::cmd("HDEL")
                 .arg(key_funnel_active(&bot_id))
@@ -262,7 +261,7 @@ async fn evaluate_armed_for_symbol(
                 sym,
                 bot_id,
                 (now_ms - setup.armed_at_ms) / 1000,
-                effective_ttl_secs
+                max_ttl_secs
             );
             let exp_ev = serde_json::json!({
                 "type": "SETUP_EXPIRED",
@@ -275,151 +274,178 @@ async fn evaluate_armed_for_symbol(
             continue;
         }
 
-        // Check trigger compatibility (supports WatchSignal Tick / CandleClose + legacy triggers)
-        let trigger_tf = match (trigger_kind, &wf.trigger) {
-            (TriggerEventKind::Tick, CompiledTrigger::WatchSignal { check_tf: None, .. }) => None,
-            (
-                TriggerEventKind::CandleClose(tf),
-                CompiledTrigger::WatchSignal {
-                    check_tf: Some(wtf),
-                    ..
-                },
-            ) if tf == *wtf => Some(tf),
-            (
-                TriggerEventKind::IndexFrame(tf),
-                CompiledTrigger::WatchSignal {
-                    check_tf: Some(wtf),
-                    ..
-                },
-            ) if tf == *wtf => Some(tf),
-            (TriggerEventKind::IndexFrame(tf), CompiledTrigger::WatchSignal { check_tf: None, .. }) => {
-                Some(tf)
+        let mut setup_consumed = false;
+        for entry_wf_id in &entry_wf_ids {
+            if setup_consumed {
+                break;
             }
-            (TriggerEventKind::Tick, CompiledTrigger::PriceTick { .. }) => None,
-            (TriggerEventKind::CandleClose(tf), CompiledTrigger::CandleClose { tf: wtf })
-                if tf == *wtf =>
-            {
-                Some(tf)
-            }
-            (TriggerEventKind::IndexFrame(tf), CompiledTrigger::CandleClose { tf: wtf })
-                if tf == *wtf =>
-            {
-                Some(tf)
-            }
-            (TriggerEventKind::IndexFrame(tf), CompiledTrigger::PriceTick { .. }) => Some(tf),
-            _ => continue,
-        };
-
-        // Inject `watch.price` + unlimited `watch.entry1..N` into SymbolState
-        let mut armed_state = state.clone();
-        armed_state.setup_price = Some(setup.setup_price);
-        armed_state.watch_entries = setup.entries.iter().map(|e| e.entry_price).collect();
-
-        let signals = evaluate_watcher(
-            wf,
-            sym,
-            &armed_state,
-            trigger_tf,
-            now_sec,
-            cooldowns,
-            signal_latch,
-        );
-
-        if !signals.is_empty() {
-            // Fail-closed if Admin has not published zb:billing:config
-            if !LIVE_BILLING_READY.load(Ordering::Relaxed) {
-                warn!("⛔ [entry_scanner] Blocked entry signal for {} — zb:billing:config not set in Admin", sym);
+            let Some(wf) = entry_wfs.get(entry_wf_id) else {
+                continue;
+            };
+            if !wf.symbols.matches(sym) {
                 continue;
             }
-            // Hard credit gate for Entry Scanner (no credits = no run)
-            if LIVE_ENFORCE_CREDITS.load(Ordering::Relaxed) && !binding.user_id.is_empty() {
-                let bal_micro: i64 = redis_conn
-                    .hget(KEY_CREDITS, &binding.user_id)
-                    .await
-                    .unwrap_or(0);
-                if bal_micro <= 0 {
-                    if crate::wire::emit_insufficient_credits_log(
-                        redis_conn,
-                        &bot_id,
-                        "ENTRY",
-                        sym,
-                        "Insufficient credits — entry signal skipped. Top up credits in Billing.",
-                    )
-                    .await
-                    {
-                        warn!(
-                            "💳 [entry_scanner] Bot {} skipped {} — insufficient credits ({} micro-USD)",
-                            bot_id, sym, bal_micro
-                        );
-                    }
+
+            // Per-template Watch Expiry TTL & Multi-Entry Mode from `WatchSignalTrigger`
+            let (effective_ttl_secs, multi_entry_mode) = match &wf.trigger {
+                CompiledTrigger::WatchSignal {
+                    ttl_secs,
+                    multi_entry_mode,
+                    ..
+                } => (*ttl_secs, *multi_entry_mode),
+                _ => (binding.setup_ttl_secs, MultiEntryMode::SingleEntry),
+            };
+            if now_ms - setup.armed_at_ms > effective_ttl_secs * 1000 {
+                continue;
+            }
+
+            // Check trigger compatibility (supports WatchSignal Tick / CandleClose + legacy triggers)
+            let trigger_tf = match (trigger_kind, &wf.trigger) {
+                (TriggerEventKind::Tick, CompiledTrigger::WatchSignal { check_tf: None, .. }) => None,
+                (
+                    TriggerEventKind::CandleClose(tf),
+                    CompiledTrigger::WatchSignal {
+                        check_tf: Some(wtf),
+                        ..
+                    },
+                ) if tf == *wtf => Some(tf),
+                (
+                    TriggerEventKind::IndexFrame(tf),
+                    CompiledTrigger::WatchSignal {
+                        check_tf: Some(wtf),
+                        ..
+                    },
+                ) if tf == *wtf => Some(tf),
+                (TriggerEventKind::IndexFrame(tf), CompiledTrigger::WatchSignal { check_tf: None, .. }) => {
+                    Some(tf)
+                }
+                (TriggerEventKind::Tick, CompiledTrigger::PriceTick { .. }) => None,
+                (TriggerEventKind::CandleClose(tf), CompiledTrigger::CandleClose { tf: wtf })
+                    if tf == *wtf =>
+                {
+                    Some(tf)
+                }
+                (TriggerEventKind::IndexFrame(tf), CompiledTrigger::CandleClose { tf: wtf })
+                    if tf == *wtf =>
+                {
+                    Some(tf)
+                }
+                (TriggerEventKind::IndexFrame(tf), CompiledTrigger::PriceTick { .. }) => Some(tf),
+                _ => continue,
+            };
+
+            // Inject `watch.price` + unlimited `watch.entry1..N` into SymbolState
+            let mut armed_state = state.clone();
+            armed_state.setup_price = Some(setup.setup_price);
+            armed_state.watch_entries = setup.entries.iter().map(|e| e.entry_price).collect();
+
+            let signals = evaluate_watcher(
+                wf,
+                sym,
+                &armed_state,
+                trigger_tf,
+                now_sec,
+                cooldowns,
+                signal_latch,
+            );
+
+            if !signals.is_empty() {
+                // Fail-closed if Admin has not published zb:billing:config
+                if !LIVE_BILLING_READY.load(Ordering::Relaxed) {
+                    warn!("⛔ [entry_scanner] Blocked entry signal for {} — zb:billing:config not set in Admin", sym);
                     continue;
                 }
-            }
-            if multi_entry_mode == MultiEntryMode::SingleEntry {
-                if let Some(first_sig) = signals.into_iter().next() {
-                    if crate::wire::is_exec_bot_at_capacity(
-                        redis_conn,
-                        &bot_id,
-                        sym,
-                        first_sig.merge_position,
-                    )
-                    .await
-                    {
+                // Hard credit gate for Entry Scanner (no credits = no run)
+                if LIVE_ENFORCE_CREDITS.load(Ordering::Relaxed) && !binding.user_id.is_empty() {
+                    let bal_micro: i64 = redis_conn
+                        .hget(KEY_CREDITS, &binding.user_id)
+                        .await
+                        .unwrap_or(0);
+                    if bal_micro <= 0 {
+                        if crate::wire::emit_insufficient_credits_log(
+                            redis_conn,
+                            &bot_id,
+                            "ENTRY",
+                            sym,
+                            "Insufficient credits — entry signal skipped. Top up credits in Billing.",
+                        )
+                        .await
+                        {
+                            warn!(
+                                "💳 [entry_scanner] Bot {} skipped {} — insufficient credits ({} micro-USD)",
+                                bot_id, sym, bal_micro
+                            );
+                        }
                         continue;
                     }
-                    // Consume setup immediately so 1 Watch -> 1 Buy Signal
-                    remove_armed_mem(&bot_id, sym, armed, armed_by_symbol);
-                    let _: redis::RedisResult<()> = redis::cmd("HDEL")
-                        .arg(key_funnel_active(&bot_id))
-                        .arg(sym)
-                        .query_async(redis_conn)
-                        .await;
-                    let trig_ev = serde_json::json!({
-                        "type": "SETUP_EXPIRED",
-                        "bot_id": &bot_id,
-                        "user_id": &binding.user_id,
-                        "symbol": sym,
-                        "reason": "TRIGGERED",
-                    });
-                    xadd_json(redis_conn, STREAM_DB_EVENTS, STREAM_DB_MAXLEN, &trig_ev.to_string()).await;
-                    let usage_ev = serde_json::json!({
-                        "kind": "ENTRY_SIGNAL",
-                        "idempotency_key": format!("entry:{}:{}", bot_id, first_sig.signal_id),
-                        "user_id": &binding.user_id,
-                        "bot_id": &bot_id,
-                        "workflow_id": &binding.entry_workflow_id,
-                        "symbol": sym,
-                        "is_demo": binding.exchange.eq_ignore_ascii_case("demo"),
-                        "ts": now_sec
-                    });
-                    xadd_json(redis_conn, STREAM_USAGE_EVENTS, STREAM_USAGE_MAXLEN, &usage_ev.to_string()).await;
-                    emit_entry_signal(first_sig, binding, &setup, redis_conn).await;
                 }
-            } else {
-                // Multi-Entry / Grid / DCA mode: keep symbol armed until TTL expires
-                for sig in signals {
-                    if crate::wire::is_exec_bot_at_capacity(
-                        redis_conn,
-                        &bot_id,
-                        sym,
-                        sig.merge_position,
-                    )
-                    .await
-                    {
-                        continue;
+                if multi_entry_mode == MultiEntryMode::SingleEntry {
+                    if let Some(first_sig) = signals.into_iter().next() {
+                        if crate::wire::is_exec_bot_at_capacity(
+                            redis_conn,
+                            &bot_id,
+                            sym,
+                            first_sig.merge_position,
+                        )
+                        .await
+                        {
+                            continue;
+                        }
+                        // Consume setup immediately so 1 Watch -> 1 Buy Signal
+                        setup_consumed = true;
+                        remove_armed_mem(&bot_id, sym, armed, armed_by_symbol);
+                        let _: redis::RedisResult<()> = redis::cmd("HDEL")
+                            .arg(key_funnel_active(&bot_id))
+                            .arg(sym)
+                            .query_async(redis_conn)
+                            .await;
+                        let trig_ev = serde_json::json!({
+                            "type": "SETUP_EXPIRED",
+                            "bot_id": &bot_id,
+                            "user_id": &binding.user_id,
+                            "symbol": sym,
+                            "reason": "TRIGGERED",
+                        });
+                        xadd_json(redis_conn, STREAM_DB_EVENTS, STREAM_DB_MAXLEN, &trig_ev.to_string()).await;
+                        let usage_ev = serde_json::json!({
+                            "kind": "ENTRY_SIGNAL",
+                            "idempotency_key": format!("entry:{}:{}", bot_id, first_sig.signal_id),
+                            "user_id": &binding.user_id,
+                            "bot_id": &bot_id,
+                            "workflow_id": entry_wf_id,
+                            "symbol": sym,
+                            "is_demo": binding.exchange.eq_ignore_ascii_case("demo"),
+                            "ts": now_sec
+                        });
+                        xadd_json(redis_conn, STREAM_USAGE_EVENTS, STREAM_USAGE_MAXLEN, &usage_ev.to_string()).await;
+                        emit_entry_signal(first_sig, binding, &setup, redis_conn).await;
                     }
-                    let usage_ev = serde_json::json!({
-                        "kind": "ENTRY_SIGNAL",
-                        "idempotency_key": format!("entry:{}:{}", bot_id, sig.signal_id),
-                        "user_id": &binding.user_id,
-                        "bot_id": &bot_id,
-                        "workflow_id": &binding.entry_workflow_id,
-                        "symbol": sym,
-                        "is_demo": binding.exchange.eq_ignore_ascii_case("demo"),
-                        "ts": now_sec
-                    });
-                    xadd_json(redis_conn, STREAM_USAGE_EVENTS, STREAM_USAGE_MAXLEN, &usage_ev.to_string()).await;
-                    emit_entry_signal(sig, binding, &setup, redis_conn).await;
+                } else {
+                    // Multi-Entry / Grid / DCA mode: keep symbol armed until TTL expires
+                    for sig in signals {
+                        if crate::wire::is_exec_bot_at_capacity(
+                            redis_conn,
+                            &bot_id,
+                            sym,
+                            sig.merge_position,
+                        )
+                        .await
+                        {
+                            continue;
+                        }
+                        let usage_ev = serde_json::json!({
+                            "kind": "ENTRY_SIGNAL",
+                            "idempotency_key": format!("entry:{}:{}", bot_id, sig.signal_id),
+                            "user_id": &binding.user_id,
+                            "bot_id": &bot_id,
+                            "workflow_id": entry_wf_id,
+                            "symbol": sym,
+                            "is_demo": binding.exchange.eq_ignore_ascii_case("demo"),
+                            "ts": now_sec
+                        });
+                        xadd_json(redis_conn, STREAM_USAGE_EVENTS, STREAM_USAGE_MAXLEN, &usage_ev.to_string()).await;
+                        emit_entry_signal(sig, binding, &setup, redis_conn).await;
+                    }
                 }
             }
         }
@@ -621,20 +647,22 @@ pub async fn run() {
                         if let Ok(setup) = decode_bin::<ArmedSetup>(payload) {
                             if let Some(binding) = bindings.get(&setup.bot_id) {
                                 let sym = normalize_symbol(&setup.symbol);
-                                // Reset latch for this entry workflow + symbol so a fresh Setup can fire cleanly
+                                // Reset latch for all attached entry workflows + symbol so a fresh Setup can fire cleanly
                                 let ex = setup.exchange.to_lowercase();
-                                signal_latch.remove(&(
-                                    ex.clone(),
-                                    binding.entry_workflow_id.clone(),
-                                    sym.clone(),
-                                    "BUY".to_string(),
-                                ));
-                                signal_latch.remove(&(
-                                    ex,
-                                    binding.entry_workflow_id.clone(),
-                                    sym.clone(),
-                                    "SELL".to_string(),
-                                ));
+                                for ewf_id in binding.all_entry_workflow_ids() {
+                                    signal_latch.remove(&(
+                                        ex.clone(),
+                                        ewf_id.clone(),
+                                        sym.clone(),
+                                        "BUY".to_string(),
+                                    ));
+                                    signal_latch.remove(&(
+                                        ex.clone(),
+                                        ewf_id,
+                                        sym.clone(),
+                                        "SELL".to_string(),
+                                    ));
+                                }
                                 info!(
                                     "🔫 [entry_scanner] Armed {} @ {:.6} for bot={} (entry_wf={})",
                                     sym,

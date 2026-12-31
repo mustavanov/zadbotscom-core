@@ -577,6 +577,21 @@ async fn handle_signal_intent(
         return;
     };
 
+    if let Some(ref sched) = bot.schedule {
+        if !sched.is_within_now_utc() {
+            crate::wire::emit_bot_log(
+                redis_conn,
+                &bot.bot_id,
+                "EXEC",
+                "INFO",
+                &intent.symbol,
+                "Skipped BUY — outside active trading schedule",
+            )
+            .await;
+            return;
+        }
+    }
+
     let trig = &bot.execution.signal_trigger;
     if trig.accepted_side != "ANY" && !trig.accepted_side.eq_ignore_ascii_case(&intent.side) {
         return;
@@ -1646,6 +1661,10 @@ async fn handle_fill_event(
             ),
         )
         .await;
+
+        if let Some(bot_snap) = bots.get(bot_id).map(|b| b.clone()) {
+            maybe_trigger_global_stop_loss(&bot_snap, bots, market, redis_conn, true).await;
+        }
     } else if matches!(fill.status.as_str(), "REJECTED" | "CANCELED" | "EXPIRED") {
         let _: redis::RedisResult<()> = redis_conn.hdel(KEY_CID_MAP, &fill.client_order_id).await;
         let err_lc = fill
@@ -1997,10 +2016,27 @@ async fn check_open_trades_for_symbol(
         let Some(bot_ref) = bots.get(bot_id) else {
             continue;
         };
+        let has_global_sl = bot_ref
+            .global_stop_loss
+            .as_ref()
+            .is_some_and(|g| g.enabled && g.max_loss_usdt > 0.0);
+        let bot_for_gsl = if has_global_sl && snap.price < trade.entry_price {
+            Some(bot_ref.clone())
+        } else {
+            None
+        };
         let Some(exit_plan) = bot_ref.execution.exit.clone() else {
+            drop(bot_ref);
+            if let Some(b) = bot_for_gsl {
+                maybe_trigger_global_stop_loss(&b, bots, market, redis_conn, false).await;
+            }
             continue;
         };
         drop(bot_ref);
+
+        if let Some(b) = bot_for_gsl {
+            maybe_trigger_global_stop_loss(&b, bots, market, redis_conn, false).await;
+        }
 
         let prev_trailing_active = trade.trailing_activated;
         let prev_floor = trade.trailing_floor_price;
@@ -2710,6 +2746,149 @@ async fn rearm_open_trades_for_bots(
                 )
                 .await;
             }
+        }
+    }
+}
+
+static GLOBAL_SL_TICK_THROTTLE: std::sync::OnceLock<DashMap<String, std::time::Instant>> =
+    std::sync::OnceLock::new();
+
+/// Evaluates a bot's Global Stop-Loss (realized PnL + live unrealized PnL across OPEN trades).
+/// If breached, pauses the bot immediately, notifies `db_worker` (Postgres + WS + Telegram),
+/// and optionally dispatches `Force-Close` for all OPEN trades (`CloseAndPause`).
+async fn maybe_trigger_global_stop_loss(
+    bot: &CompiledBotExec,
+    bots: &DashMap<String, CompiledBotExec>,
+    market: &DashMap<String, MarketSnap>,
+    redis_conn: &mut redis::aio::ConnectionManager,
+    force_check: bool,
+) {
+    let Some(ref gsl) = bot.global_stop_loss else {
+        return;
+    };
+    if !gsl.enabled || !gsl.max_loss_usdt.is_finite() || gsl.max_loss_usdt <= 0.0 {
+        return;
+    }
+    if !force_check {
+        let throttle = GLOBAL_SL_TICK_THROTTLE.get_or_init(DashMap::new);
+        if let Some(last) = throttle.get(&bot.bot_id) {
+            if last.elapsed() < Duration::from_secs(3) {
+                return;
+            }
+        }
+        throttle.insert(bot.bot_id.clone(), std::time::Instant::now());
+        if throttle.len() > 2000 {
+            throttle.retain(|_, ts| ts.elapsed() < Duration::from_secs(60));
+        }
+    }
+
+    let realized_pnl: f64 = redis::cmd("HGET")
+        .arg(key_bot_wallet(&bot.bot_id))
+        .arg("realized_pnl_usdt")
+        .query_async::<Option<String>>(redis_conn)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0.0);
+
+    let trades_raw: HashMap<String, Vec<u8>> = redis::cmd("HGETALL")
+        .arg(key_live_trades(&bot.bot_id))
+        .query_async(redis_conn)
+        .await
+        .unwrap_or_default();
+    let mut unrealized_pnl = 0.0_f64;
+    let mut open_trade_ids: Vec<String> = Vec::new();
+    for bytes in trades_raw.values() {
+        if let Ok(t) = decode_bin::<LiveTrade>(bytes) {
+            if t.status == "OPEN" && t.remaining_qty > 0.0 && t.entry_price > 0.0 {
+                open_trade_ids.push(t.trade_id.clone());
+                let sym = t.symbol.to_uppercase().trim_end_matches("USDT").to_string();
+                let live_px = market
+                    .get(&sym)
+                    .map(|m| if m.bid > 0.0 { m.bid } else { m.price })
+                    .unwrap_or(t.entry_price);
+                if live_px > 0.0 {
+                    unrealized_pnl += (live_px - t.entry_price) * t.remaining_qty;
+                }
+            }
+        }
+    }
+
+    let net_equity_pnl = realized_pnl + unrealized_pnl;
+    if net_equity_pnl > -gsl.max_loss_usdt {
+        return;
+    }
+
+    let lock_key = format!("zb:lock:global_sl:{}", bot.bot_id);
+    let acquired: Option<String> = redis::cmd("SET")
+        .arg(&lock_key)
+        .arg("1")
+        .arg("NX")
+        .arg("EX")
+        .arg(60)
+        .query_async(redis_conn)
+        .await
+        .ok()
+        .flatten();
+    if acquired.is_none() {
+        return;
+    }
+
+    // Immediately pull bot from active execution memory & Redis so zero new buys can fire
+    bots.remove(&bot.bot_id);
+    let _: redis::RedisResult<()> = redis::cmd("HDEL")
+        .arg(KEY_BOTS_EXEC)
+        .arg(&bot.bot_id)
+        .query_async(redis_conn)
+        .await;
+
+    let action_label = match gsl.action {
+        crate::workflow::exec_ir::GlobalStopLossAction::CloseAndPause => "CLOSE_AND_PAUSE",
+        crate::workflow::exec_ir::GlobalStopLossAction::PauseOnly => "PAUSE_ONLY",
+    };
+    warn!(
+        "🛑 [executor] GLOBAL STOP-LOSS triggered for bot={} | net_pnl={:+.2} USDT (limit=-{:.2} USDT) | action={}",
+        bot.bot_id, net_equity_pnl, gsl.max_loss_usdt, action_label
+    );
+    crate::wire::emit_bot_log(
+        redis_conn,
+        &bot.bot_id,
+        "EXIT",
+        "WARN",
+        "GLOBAL_SL",
+        format!(
+            "Global Stop-Loss triggered ({:+.2} USDT <= -{:.2} USDT limit) — bot PAUSED ({})",
+            net_equity_pnl, gsl.max_loss_usdt, action_label
+        ),
+    )
+    .await;
+
+    emit_db_event(
+        redis_conn,
+        serde_json::json!({
+            "type": "BOT_STATUS_CHANGED",
+            "bot_id": &bot.bot_id,
+            "user_id": &bot.user_id,
+            "status": "PAUSED",
+            "reason": format!(
+                "GLOBAL_STOP_LOSS:{:.2}:{:.2}:{}",
+                net_equity_pnl, gsl.max_loss_usdt, action_label
+            )
+        }),
+    )
+    .await;
+
+    if gsl.action == crate::workflow::exec_ir::GlobalStopLossAction::CloseAndPause {
+        for tid in open_trade_ids {
+            let cmd_payload = serde_json::json!({
+                "bot_id": &bot.bot_id,
+                "trade_id": tid,
+                "reason": "GLOBAL_STOP_LOSS"
+            });
+            let _: redis::RedisResult<()> = redis_conn
+                .publish(CH_FORCE_CLOSE, cmd_payload.to_string())
+                .await;
         }
     }
 }

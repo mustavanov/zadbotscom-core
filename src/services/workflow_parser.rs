@@ -59,9 +59,9 @@ async fn ensure_bots_table(pool: &PgPool) {
 
 async fn fetch_active_watcher_ids(pool: &PgPool) -> Result<HashSet<String>, sqlx::Error> {
     // Full-market `scanner` runs:
-    //  1) All active `setup_workflow_id`s
-    //  2) Standalone `entry_workflow_id`s that do NOT have a preceding `setup_workflow_id`.
-    // Funnel `entry_workflow_id`s (where `setup_workflow_id` IS set) are owned exclusively
+    //  1) All active `setup_workflow_id`s + `config->'setupWorkflowIds'` array entries
+    //  2) Standalone `entry_workflow_id`s / `config->'entryWorkflowIds'` that do NOT have any preceding setup watcher.
+    // Funnel `entry_workflow_id`s (where at least one setup watcher IS set) are owned exclusively
     // by the dedicated `entry_scanner` binary via `zb:workflows:entry:compiled`.
     let rows: Vec<(String,)> = sqlx::query_as(
         r#"
@@ -70,11 +70,39 @@ async fn fetch_active_watcher_ids(pool: &PgPool) -> Result<HashSet<String>, sqlx
             FROM bots
             WHERE status = 'ACTIVE' AND setup_workflow_id IS NOT NULL AND setup_workflow_id <> ''
             UNION
+            SELECT elem AS wf_id
+            FROM bots,
+                 LATERAL jsonb_array_elements_text(
+                     CASE WHEN jsonb_typeof(config->'setupWorkflowIds') = 'array'
+                          THEN config->'setupWorkflowIds'
+                          ELSE '[]'::jsonb END
+                 ) AS elem
+            WHERE status = 'ACTIVE' AND elem <> ''
+            UNION
             SELECT entry_workflow_id AS wf_id
             FROM bots
             WHERE status = 'ACTIVE'
               AND (setup_workflow_id IS NULL OR setup_workflow_id = '')
+              AND (
+                  jsonb_typeof(config->'setupWorkflowIds') IS DISTINCT FROM 'array'
+                  OR jsonb_array_length(config->'setupWorkflowIds') = 0
+              )
               AND entry_workflow_id IS NOT NULL AND entry_workflow_id <> ''
+            UNION
+            SELECT elem AS wf_id
+            FROM bots,
+                 LATERAL jsonb_array_elements_text(
+                     CASE WHEN jsonb_typeof(config->'entryWorkflowIds') = 'array'
+                          THEN config->'entryWorkflowIds'
+                          ELSE '[]'::jsonb END
+                 ) AS elem
+            WHERE status = 'ACTIVE'
+              AND (setup_workflow_id IS NULL OR setup_workflow_id = '')
+              AND (
+                  jsonb_typeof(config->'setupWorkflowIds') IS DISTINCT FROM 'array'
+                  OR jsonb_array_length(config->'setupWorkflowIds') = 0
+              )
+              AND elem <> ''
         ) AS active_wfs
         "#,
     )
@@ -89,7 +117,12 @@ async fn is_watcher_active(pool: &PgPool, wf_id: &str) -> Result<bool, sqlx::Err
         SELECT EXISTS(
             SELECT 1 FROM bots
             WHERE status = 'ACTIVE'
-              AND (setup_workflow_id = $1 OR entry_workflow_id = $1)
+              AND (
+                  setup_workflow_id = $1
+                  OR entry_workflow_id = $1
+                  OR (jsonb_typeof(config->'setupWorkflowIds') = 'array' AND (config->'setupWorkflowIds') ? $1)
+                  OR (jsonb_typeof(config->'entryWorkflowIds') = 'array' AND (config->'entryWorkflowIds') ? $1)
+              )
         )
         "#,
     )
@@ -97,6 +130,102 @@ async fn is_watcher_active(pool: &PgPool, wf_id: &str) -> Result<bool, sqlx::Err
     .fetch_one(pool)
     .await?;
     Ok(exists)
+}
+
+fn extract_bot_wf_ids(
+    config: &serde_json::Value,
+    key: &str,
+    fallback: Option<&str>,
+    max_len: usize,
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    if let Some(arr) = config.get(key).and_then(|v| v.as_array()) {
+        for item in arr {
+            if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                if seen.insert(s.to_string()) && out.len() < max_len {
+                    out.push(s.to_string());
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        if let Some(s) = fallback.map(str::trim).filter(|s| !s.is_empty()) {
+            out.push(s.to_string());
+        }
+    }
+    out
+}
+
+fn parse_bot_schedule(
+    config: &serde_json::Value,
+) -> Option<crate::workflow::exec_ir::BotScheduleConfig> {
+    let sched = config.get("schedule")?;
+    let enabled = sched.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+    if !enabled {
+        return None;
+    }
+    let start_minute_utc = sched
+        .get("startMinuteUtc")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(480)
+        .min(1439) as u16;
+    let end_minute_utc = sched
+        .get("endMinuteUtc")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(1200)
+        .min(1439) as u16;
+    let mut days_mask: u8 = 0;
+    if let Some(arr) = sched.get("daysOfWeek").and_then(|v| v.as_array()) {
+        for d in arr {
+            if let Some(n) = d.as_u64() {
+                if n <= 6 {
+                    days_mask |= 1u8 << (n as u8);
+                }
+            }
+        }
+    }
+    if days_mask == 0 {
+        days_mask = 0x7F;
+    }
+    Some(crate::workflow::exec_ir::BotScheduleConfig {
+        enabled: true,
+        start_minute_utc,
+        end_minute_utc,
+        days_mask,
+    })
+}
+
+fn parse_global_stop_loss(
+    config: &serde_json::Value,
+    max_capital_cap_usdt: f64,
+) -> Option<crate::workflow::exec_ir::GlobalStopLossConfig> {
+    let gsl = config.get("globalStopLoss")?;
+    let enabled = gsl.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+    if !enabled {
+        return None;
+    }
+    let mode = gsl.get("mode").and_then(|v| v.as_str()).unwrap_or("USDT");
+    let raw_val = gsl
+        .get("value")
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite() && *v > 0.0)?;
+    let max_loss_usdt = if mode.eq_ignore_ascii_case("PCT") {
+        (max_capital_cap_usdt * raw_val.min(100.0) / 100.0).max(1.0)
+    } else {
+        raw_val
+    };
+    let action = match gsl.get("action").and_then(|v| v.as_str()).unwrap_or("PAUSE_ONLY") {
+        s if s.eq_ignore_ascii_case("CLOSE_AND_PAUSE") => {
+            crate::workflow::exec_ir::GlobalStopLossAction::CloseAndPause
+        }
+        _ => crate::workflow::exec_ir::GlobalStopLossAction::PauseOnly,
+    };
+    Some(crate::workflow::exec_ir::GlobalStopLossConfig {
+        enabled: true,
+        max_loss_usdt,
+        action,
+    })
 }
 
 async fn load_watchlists_map(
@@ -590,8 +719,18 @@ async fn sync_active_execution_bots(
 
     for b in &bots {
         let bot_id = b.id.to_string();
-        let setup = b.setup_workflow_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
-        let entry = b.entry_workflow_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let setup_ids = extract_bot_wf_ids(
+            &b.config,
+            "setupWorkflowIds",
+            b.setup_workflow_id.as_deref(),
+            5,
+        );
+        let entry_ids = extract_bot_wf_ids(
+            &b.config,
+            "entryWorkflowIds",
+            b.entry_workflow_id.as_deref(),
+            3,
+        );
         let exec = b.execution_workflow_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
 
         if let Some(cid) = b.credential_id {
@@ -605,9 +744,15 @@ async fn sync_active_execution_bots(
         // (DEMO_TRIAL passes are strictly restricted to `exchange == "demo"` bots)
         let is_demo_bot = b.exchange.trim().eq_ignore_ascii_case("demo");
         let mut mkt_unauthorized = false;
-        for wf_opt in [setup, entry, exec] {
-            if let Some(lid) = wf_opt
-                .and_then(|s| s.strip_prefix("mkt:"))
+        let all_wfs: Vec<&str> = setup_ids
+            .iter()
+            .map(|s| s.as_str())
+            .chain(entry_ids.iter().map(|s| s.as_str()))
+            .chain(exec.into_iter())
+            .collect();
+        for wf_str in all_wfs {
+            if let Some(lid) = wf_str
+                .strip_prefix("mkt:")
                 .and_then(|rest| rest.split_once(':'))
                 .map(|(lid, _)| lid.trim())
                 .filter(|lid| !lid.is_empty())
@@ -629,44 +774,50 @@ async fn sync_active_execution_bots(
             continue;
         }
 
-        match (setup, entry, exec) {
-            // 3-stage (`Setup -> Entry -> Execution`) OR 2-stage Signals-Only (`Setup -> Entry`):
-            // `scanner` runs Setup across the full market -> arms `zb:funnel:active:<bot_id>`.
-            // Dedicated `entry_scanner` watches ONLY armed symbols and evaluates `entry_workflow_id`.
-            (Some(s), Some(e), exec_opt) => {
-                routes.entry(s.to_string()).or_default().push(WatcherRoute::FunnelSetup {
+        if !setup_ids.is_empty() && !entry_ids.is_empty() {
+            // 3-stage (`Setup[1..5] -> Entry[1..3] -> Execution`) OR 2-stage Signals-Only (`Setup[1..5] -> Entry[1..3]`):
+            // `scanner` runs all attached Setup Watchers -> arms `zb:funnel:active:<bot_id>`.
+            // Dedicated `entry_scanner` watches ONLY armed symbols and evaluates all attached Entry Watchers.
+            let primary_entry = entry_ids[0].clone();
+            for s in &setup_ids {
+                routes.entry(s.clone()).or_default().push(WatcherRoute::FunnelSetup {
                     bot_id: bot_id.clone(),
                     user_id: b.user_id.clone(),
-                    entry_workflow_id: e.to_string(),
-                });
-                entry_wf_ids.insert(e.to_string());
-                entry_bindings.push(EntryBotBinding {
-                    bot_id,
-                    user_id: b.user_id.clone(),
-                    exchange: b.exchange.clone(),
-                    setup_workflow_id: s.to_string(),
-                    entry_workflow_id: e.to_string(),
-                    has_execution: exec_opt.is_some(),
-                    setup_ttl_secs: default_setup_ttl_secs,
+                    entry_workflow_id: primary_entry.clone(),
                 });
             }
-            (None, Some(e), Some(_)) => {
-                routes.entry(e.to_string()).or_default().push(WatcherRoute::ExecuteBot {
-                    bot_id,
-                    user_id: b.user_id.clone(),
-                    exchange: b.exchange.clone(),
-                    requires_setup_funnel: false,
-                });
+            for e in &entry_ids {
+                entry_wf_ids.insert(e.clone());
             }
-            (Some(s), None, Some(_)) => {
-                routes.entry(s.to_string()).or_default().push(WatcherRoute::ExecuteBot {
-                    bot_id,
+            entry_bindings.push(EntryBotBinding {
+                bot_id,
+                user_id: b.user_id.clone(),
+                exchange: b.exchange.clone(),
+                setup_workflow_id: setup_ids[0].clone(),
+                entry_workflow_id: primary_entry,
+                setup_workflow_ids: setup_ids,
+                entry_workflow_ids: entry_ids,
+                has_execution: exec.is_some(),
+                setup_ttl_secs: default_setup_ttl_secs,
+            });
+        } else if setup_ids.is_empty() && !entry_ids.is_empty() && exec.is_some() {
+            for e in &entry_ids {
+                routes.entry(e.clone()).or_default().push(WatcherRoute::ExecuteBot {
+                    bot_id: bot_id.clone(),
                     user_id: b.user_id.clone(),
                     exchange: b.exchange.clone(),
                     requires_setup_funnel: false,
                 });
             }
-            _ => {}
+        } else if !setup_ids.is_empty() && entry_ids.is_empty() && exec.is_some() {
+            for s in &setup_ids {
+                routes.entry(s.clone()).or_default().push(WatcherRoute::ExecuteBot {
+                    bot_id: bot_id.clone(),
+                    user_id: b.user_id.clone(),
+                    exchange: b.exchange.clone(),
+                    requires_setup_funnel: false,
+                });
+            }
         }
     }
 
@@ -812,19 +963,37 @@ async fn sync_active_execution_bots(
             .config
             .get("maxOpenTrades")
             .and_then(|v| v.as_u64())
-            .unwrap_or(5)
-            .max(1) as u32;
+            .unwrap_or(50)
+            .clamp(1, 50) as u32;
+        let setup_workflow_ids = extract_bot_wf_ids(
+            &b.config,
+            "setupWorkflowIds",
+            b.setup_workflow_id.as_deref(),
+            5,
+        );
+        let entry_workflow_ids = extract_bot_wf_ids(
+            &b.config,
+            "entryWorkflowIds",
+            b.entry_workflow_id.as_deref(),
+            3,
+        );
+        let schedule = parse_bot_schedule(&b.config);
+        let global_stop_loss = parse_global_stop_loss(&b.config, max_capital_cap_usdt);
 
         let bundle = CompiledBotExec {
             bot_id: bot_id.clone(),
             user_id: b.user_id.clone(),
             cred_id: b.credential_id.map(|c| c.to_string()),
             exchange: b.exchange.clone(),
-            setup_workflow_id: b.setup_workflow_id.clone(),
-            entry_workflow_id: b.entry_workflow_id.clone(),
+            setup_workflow_id: setup_workflow_ids.first().cloned().or_else(|| b.setup_workflow_id.clone()),
+            entry_workflow_id: entry_workflow_ids.first().cloned().or_else(|| b.entry_workflow_id.clone()),
+            setup_workflow_ids,
+            entry_workflow_ids,
             max_capital_cap_usdt,
             base_trade_size_usdt,
             max_open_trades,
+            schedule,
+            global_stop_loss,
             execution: exec_ir.clone(),
         };
         if let Ok(bytes) = encode_bin(&bundle) {
