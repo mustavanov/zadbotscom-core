@@ -1867,7 +1867,7 @@ pub async fn run() {
                             if let Ok(tid) = Uuid::parse_str(&trade_id) {
                                 let meta_val = meta.unwrap_or_else(|| serde_json::json!({}));
                                 let _ = sqlx::query(
-                                    "UPDATE trades SET status='OPEN', entry_price=$2, qty=$3, remaining_qty=$3, fee_usdt=$4, opened_at=$5, meta=$6 WHERE id=$1",
+                                    "UPDATE trades SET status='OPEN', entry_price=$2, qty=$3, remaining_qty=$3, fee_usdt=$4, opened_at=$5, meta=COALESCE(meta, '{}'::jsonb) || $6 WHERE id=$1",
                                 )
                                 .bind(tid)
                                 .bind(entry_price)
@@ -1920,7 +1920,7 @@ pub async fn run() {
                                     r#"
                                     UPDATE trades
                                     SET entry_price = $2, qty = $3, remaining_qty = $4,
-                                        notional_usdt = $5, fee_usdt = $6, meta = $7
+                                        notional_usdt = $5, fee_usdt = $6, meta = COALESCE(meta, '{}'::jsonb) || $7
                                     WHERE id = $1
                                     "#,
                                 )
