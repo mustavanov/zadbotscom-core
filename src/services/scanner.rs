@@ -542,6 +542,7 @@ pub fn evaluate_watcher(
                     suggested_tps,
                     entry_zones: Vec::new(),
                     indicators,
+                    alert_message: None,
                     emitted_at: now_sec,
                 });
                 for &nxt in &node.next_main {
@@ -643,6 +644,7 @@ pub fn evaluate_watcher(
                     suggested_tps,
                     entry_zones: resolved_zones,
                     indicators: Vec::new(),
+                    alert_message: None,
                     emitted_at: now_sec,
                 });
                 for &nxt in &node.next_main {
@@ -745,6 +747,7 @@ pub fn evaluate_watcher(
                     suggested_tps,
                     entry_zones: resolved_zones,
                     indicators: Vec::new(),
+                    alert_message: None,
                     emitted_at: now_sec,
                 });
                 for &nxt in &node.next_main {
@@ -881,6 +884,7 @@ pub fn evaluate_watcher(
                             }],
                             entry_zones: Vec::new(),
                             indicators: Vec::new(),
+                            alert_message: None,
                             emitted_at: now_sec,
                         });
                     }
@@ -949,17 +953,74 @@ pub fn evaluate_watcher(
                             suggested_tps: rung_tps,
                             entry_zones: Vec::new(),
                             indicators: Vec::new(),
+                            alert_message: None,
                             emitted_at: now_sec,
                         });
                     }
                 }
+            }
+            CompiledNodeKind::TelegramAlert { message } => {
+                let side_key = "ALERT".to_string();
+                if !active_sides.contains(&side_key) {
+                    active_sides.push(side_key.clone());
+                }
+                let latch_key = (
+                    exchange.clone(),
+                    wf.workflow_id.clone(),
+                    symbol.to_string(),
+                    side_key.clone(),
+                );
+                if !wf.has_explicit_cooldown {
+                    if signal_latch.contains_key(&latch_key) {
+                        continue;
+                    }
+                    signal_latch.insert(latch_key, true);
+                }
+                let base_price = state.mid_price(trigger_tf).unwrap_or(0.0);
+                let bid_px = state.price.as_ref().map(|p| p.bid).unwrap_or(base_price);
+                let ask_px = state.price.as_ref().map(|p| p.ask).unwrap_or(base_price);
+                let rendered = message
+                    .replace("{{ symbol }}", symbol)
+                    .replace("{{symbol}}", symbol)
+                    .replace("{{ price }}", &format!("{:.6}", base_price))
+                    .replace("{{price}}", &format!("{:.6}", base_price))
+                    .replace("{{ bid }}", &format!("{:.6}", bid_px))
+                    .replace("{{bid}}", &format!("{:.6}", bid_px))
+                    .replace("{{ ask }}", &format!("{:.6}", ask_px))
+                    .replace("{{ask}}", &format!("{:.6}", ask_px))
+                    .replace("{{ exchange }}", &exchange.to_uppercase())
+                    .replace("{{exchange}}", &exchange.to_uppercase())
+                    .replace("{{ workflow }}", &wf.workflow_id)
+                    .replace("{{workflow}}", &wf.workflow_id);
+                signals.push(SignalEvent {
+                    v: WIRE_VERSION,
+                    signal_id: Uuid::new_v4().to_string(),
+                    dedup_key: format!("{}:{}:{}:ALERT:{}", exchange, wf.workflow_id, symbol, now_sec),
+                    workflow_id: wf.workflow_id.clone(),
+                    workflow_version: wf.version,
+                    owner_id: wf.owner_id.clone(),
+                    bot_id: None,
+                    exchange: exchange.clone(),
+                    symbol: symbol.to_string(),
+                    side: "ALERT".to_string(),
+                    signal_kind: SignalKind::Alert,
+                    size_multiplier: 1.0,
+                    merge_position: false,
+                    price: base_price,
+                    suggested_sl: None,
+                    suggested_tps: Vec::new(),
+                    entry_zones: Vec::new(),
+                    indicators: Vec::new(),
+                    alert_message: Some(rendered),
+                    emitted_at: now_sec,
+                });
             }
         }
     }
 
     // Re-arm any side whose condition turned `false` on this evaluation
     if !wf.has_explicit_cooldown {
-        for side in ["BUY", "SELL", "WATCH"] {
+        for side in ["BUY", "SELL", "WATCH", "ALERT"] {
             if !active_sides.iter().any(|s| s == side) {
                 signal_latch.remove(&(
                     exchange.clone(),
@@ -1069,28 +1130,66 @@ async fn publish_signals(
             }
         }
 
-        let mut exec_routes_total: usize = 0;
-        let mut exec_routes_skipped_cap: usize = 0;
-        let mut non_exec_routes: usize = 0;
-        // Maps subscriber user_id -> is_demo (true only if all routed bots for that user are Demo)
-        let mut billed_subscribers: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
-        let mut any_demo_route = false;
-        let mut any_live_route = false;
-
-        // Pre-compiled funnel routing drawn by `workflow_parser` (zero guessing!)
-        if let Some(wf_routes) = routes.get(&sig.workflow_id) {
-            for r in wf_routes {
-                match r {
-                    WatcherRoute::ExecuteBot { .. } => exec_routes_total += 1,
-                    WatcherRoute::FunnelSetup { has_execution, .. } => {
-                        if *has_execution {
-                            exec_routes_total += 1;
-                        } else {
-                            non_exec_routes += 1;
+        // Dedicated Telegram Alert node (`zadbolt.notify.telegram`):
+        // Deliver directly via `db_worker` -> `notifications_worker` (independent of FunnelSetup/ExecuteBot)
+        // and bill as a single Watcher Signal per recipient.
+        if sig.signal_kind == SignalKind::Alert {
+            if let Some(ref msg) = sig.alert_message {
+                let mut recipients: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+                if let Some(wf_routes) = routes.get(&sig.workflow_id) {
+                    for route in wf_routes {
+                        match route {
+                            WatcherRoute::FunnelSetup { user_id, exchange, .. }
+                            | WatcherRoute::ExecuteBot { user_id, exchange, .. } => {
+                                if !user_id.trim().is_empty() {
+                                    let is_demo = exchange.eq_ignore_ascii_case("demo");
+                                    recipients
+                                        .entry(user_id.clone())
+                                        .and_modify(|d| { if !is_demo { *d = false; } })
+                                        .or_insert(is_demo);
+                                }
+                            }
                         }
                     }
                 }
+                if recipients.is_empty() && !sig.owner_id.is_empty() {
+                    recipients.insert(sig.owner_id.clone(), false);
+                }
+                for (uid, is_demo) in recipients {
+                    let tg_ev = serde_json::json!({
+                        "type": "TELEGRAM_ALERT",
+                        "user_id": &uid,
+                        "workflow_id": &sig.workflow_id,
+                        "symbol": &sig.symbol,
+                        "message": msg,
+                        "cooldown_key": format!("wf_tg:{}:{}:{}", sig.workflow_id, uid, sig.symbol),
+                    });
+                    xadd_json(redis_conn, STREAM_DB_EVENTS, STREAM_DB_MAXLEN, &tg_ev.to_string()).await;
+                    let usage_ev = serde_json::json!({
+                        "kind": "WATCHER_SIGNAL",
+                        "idempotency_key": format!("sig:{}:{}", sig.signal_id, uid),
+                        "user_id": &uid,
+                        "workflow_id": &sig.workflow_id,
+                        "symbol": &sig.symbol,
+                        "side": "ALERT",
+                        "signal_id": &sig.signal_id,
+                        "is_demo": is_demo,
+                        "ts": sig.emitted_at
+                    });
+                    xadd_json(redis_conn, STREAM_USAGE_EVENTS, STREAM_USAGE_MAXLEN, &usage_ev.to_string()).await;
+                }
             }
+            continue;
+        }
+
+        let mut has_routes = false;
+        let mut delivered_routes: usize = 0;
+        // Maps subscriber user_id -> is_demo (true only if all routed bots for that user are Demo)
+        let mut billed_subscribers: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+
+        // Pre-compiled funnel routing drawn by `workflow_parser` (zero guessing!)
+        if let Some(wf_routes) = routes.get(&sig.workflow_id) {
+            has_routes = !wf_routes.is_empty();
             let now_ms = chrono::Utc::now().timestamp_millis();
             for route in wf_routes {
                 match route {
@@ -1110,11 +1209,10 @@ async fn publish_signals(
                             )
                             .await
                         {
-                            exec_routes_skipped_cap += 1;
                             continue;
                         }
+                        delivered_routes += 1;
                         let route_is_demo = exchange.eq_ignore_ascii_case("demo");
-                        if route_is_demo { any_demo_route = true; } else { any_live_route = true; }
                         if !user_id.trim().is_empty() {
                             billed_subscribers
                                 .entry(user_id.clone())
@@ -1189,11 +1287,10 @@ async fn publish_signals(
                         )
                         .await
                         {
-                            exec_routes_skipped_cap += 1;
                             continue;
                         }
+                        delivered_routes += 1;
                         let route_is_demo = exchange.eq_ignore_ascii_case("demo");
-                        if route_is_demo { any_demo_route = true; } else { any_live_route = true; }
                         if !user_id.trim().is_empty() {
                             billed_subscribers
                                 .entry(user_id.clone())
@@ -1238,9 +1335,11 @@ async fn publish_signals(
             }
         }
 
-        // Watcher Capacity Gate: if ALL attached routes are Execution bots and ALL are at capacity,
-        // skip publishing, persisting & billing (0 Credits charged). Signals-Only bots are never skipped.
-        if exec_routes_total > 0 && non_exec_routes == 0 && exec_routes_skipped_cap == exec_routes_total {
+        // Delivery Gate: if this workflow has attached bot routes and ZERO bots accepted the signal
+        // (e.g. capacity full, maxConcurrentPerToken hit, outside schedule, or Watch signal with no Entry Watcher),
+        // drop it completely — no CH_SIGNALS broadcast, no DB row, and 0 Credits charged.
+        // Pure Signals-Only workflows (`has_routes == false`) still emit and bill normally.
+        if has_routes && delivered_routes == 0 {
             continue;
         }
 
@@ -1276,9 +1375,9 @@ async fn publish_signals(
         }
 
         // Push raw usage event(s) to dedicated `usage_tracker` service (single billing brain).
-        // For Marketplace (`mkt:`) watchers, bill each active subscriber `user_id` routed to this signal
-        // so PAYG buyer charges & builder royalty settlements fire accurately per buyer!
-        if sig.workflow_id.starts_with("mkt:") && !billed_subscribers.is_empty() {
+        // Always bill each active subscriber `user_id` routed to this signal (with their exact Demo/Live flag);
+        // fall back to `sig.owner_id` only for pure Signals-Only workflows with no attached bot routes.
+        if !billed_subscribers.is_empty() {
             for (sub_uid, sub_is_demo) in billed_subscribers {
                 if let Ok(usage_payload) = serde_json::to_string(&serde_json::json!({
                     "kind": "WATCHER_SIGNAL",
@@ -1295,7 +1394,6 @@ async fn publish_signals(
                 }
             }
         } else if !sig.owner_id.is_empty() {
-            let owner_is_demo = any_demo_route && !any_live_route;
             if let Ok(usage_payload) = serde_json::to_string(&serde_json::json!({
                 "kind": "WATCHER_SIGNAL",
                 "idempotency_key": format!("sig:{}", sig.signal_id),
@@ -1304,7 +1402,7 @@ async fn publish_signals(
                 "symbol": &sig.symbol,
                 "side": &sig.side,
                 "signal_id": &sig.signal_id,
-                "is_demo": owner_is_demo,
+                "is_demo": false,
                 "ts": sig.emitted_at
             })) {
                 xadd_json(redis_conn, STREAM_USAGE_EVENTS, STREAM_USAGE_MAXLEN, &usage_payload).await;

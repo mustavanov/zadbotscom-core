@@ -372,6 +372,17 @@ enum DbEventEnvelope {
         armed_at: i64,
         expires_at: i64,
     },
+    #[serde(rename = "TELEGRAM_ALERT")]
+    TelegramAlert {
+        user_id: String,
+        #[serde(default)]
+        workflow_id: String,
+        #[serde(default)]
+        symbol: String,
+        message: String,
+        #[serde(default)]
+        cooldown_key: Option<String>,
+    },
     #[serde(rename = "SETUP_EXPIRED")]
     SetupExpired {
         bot_id: String,
@@ -1137,6 +1148,23 @@ pub async fn run() {
                         });
                         ws_hub.publish_to_user(&user_id, ws_msg.to_string());
                     }
+                    Ok(DbEventEnvelope::TelegramAlert {
+                        user_id,
+                        workflow_id,
+                        symbol,
+                        message,
+                        cooldown_key,
+                    }) => {
+                        if !user_id.trim().is_empty() && !message.trim().is_empty() {
+                            tg_dispatcher.notify(
+                                &user_id,
+                                "signals",
+                                cooldown_key.or_else(|| Some(format!("wf_tg:{}:{}", workflow_id, symbol))),
+                                30,
+                                message,
+                            );
+                        }
+                    }
                     Ok(DbEventEnvelope::SetupExpired {
                         bot_id,
                         user_id,
@@ -1310,6 +1338,7 @@ pub async fn run() {
                         Ok(DbEventEnvelope::BotLog { .. })
                         | Ok(DbEventEnvelope::BalanceUpdated { .. })
                         | Ok(DbEventEnvelope::SetupArmed { .. })
+                        | Ok(DbEventEnvelope::TelegramAlert { .. })
                         | Ok(DbEventEnvelope::SetupExpired { .. })
                         | Ok(DbEventEnvelope::BotStatusChanged { .. })
                         | Ok(DbEventEnvelope::IntegrationStatusChanged { .. }) => {}

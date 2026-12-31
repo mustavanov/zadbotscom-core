@@ -301,6 +301,7 @@ pub struct SignalTarget {
 pub enum SignalKind {
     Watch,
     Buy,
+    Alert,
 }
 
 impl Default for SignalKind {
@@ -341,6 +342,8 @@ pub struct SignalEvent {
     pub suggested_tps: Vec<SignalTarget>,
     pub entry_zones: Vec<PlannedEntryZone>,
     pub indicators: Vec<(String, f64)>,
+    #[serde(default)]
+    pub alert_message: Option<String>,
     pub emitted_at: i64,
 }
 
