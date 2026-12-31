@@ -1069,29 +1069,6 @@ async fn publish_signals(
             }
         }
 
-        match encode_bin(&sig) {
-            Ok(bytes) => {
-                if let Err(e) = redis_conn.publish::<_, _, ()>(CH_SIGNALS, bytes).await {
-                    error!(
-                        "❌ [scanner] Failed to publish signal {} to {}: {}",
-                        sig.signal_id, CH_SIGNALS, e
-                    );
-                } else {
-                    info!(
-                        "📡 [scanner] Signal {} | wf={} | {} {} @ {:.6} | SL={:?} | TPs={}",
-                        sig.signal_id,
-                        sig.workflow_id,
-                        sig.side,
-                        sig.symbol,
-                        sig.price,
-                        sig.suggested_sl,
-                        sig.suggested_tps.len()
-                    );
-                }
-            }
-            Err(e) => error!("❌ [scanner] Failed to bincode-encode signal: {}", e),
-        }
-
         let mut exec_routes_total: usize = 0;
         let mut exec_routes_skipped_cap: usize = 0;
         let mut non_exec_routes: usize = 0;
@@ -1105,14 +1082,38 @@ async fn publish_signals(
             for r in wf_routes {
                 match r {
                     WatcherRoute::ExecuteBot { .. } => exec_routes_total += 1,
-                    _ => non_exec_routes += 1,
+                    WatcherRoute::FunnelSetup { has_execution, .. } => {
+                        if *has_execution {
+                            exec_routes_total += 1;
+                        } else {
+                            non_exec_routes += 1;
+                        }
+                    }
                 }
             }
             let now_ms = chrono::Utc::now().timestamp_millis();
             for route in wf_routes {
                 match route {
-                    WatcherRoute::FunnelSetup { bot_id, user_id, .. } => {
-                        let route_is_demo = sig.exchange.eq_ignore_ascii_case("demo");
+                    WatcherRoute::FunnelSetup {
+                        bot_id,
+                        user_id,
+                        exchange,
+                        has_execution,
+                        ..
+                    } => {
+                        if *has_execution
+                            && crate::wire::is_exec_bot_at_capacity(
+                                redis_conn,
+                                bot_id,
+                                &sig.symbol,
+                                sig.merge_position,
+                            )
+                            .await
+                        {
+                            exec_routes_skipped_cap += 1;
+                            continue;
+                        }
+                        let route_is_demo = exchange.eq_ignore_ascii_case("demo");
                         if route_is_demo { any_demo_route = true; } else { any_live_route = true; }
                         if !user_id.trim().is_empty() {
                             billed_subscribers
@@ -1238,9 +1239,32 @@ async fn publish_signals(
         }
 
         // Watcher Capacity Gate: if ALL attached routes are Execution bots and ALL are at capacity,
-        // skip persisting & billing (0 Credits charged). Signals-Only bots are never skipped.
+        // skip publishing, persisting & billing (0 Credits charged). Signals-Only bots are never skipped.
         if exec_routes_total > 0 && non_exec_routes == 0 && exec_routes_skipped_cap == exec_routes_total {
             continue;
+        }
+
+        match encode_bin(&sig) {
+            Ok(bytes) => {
+                if let Err(e) = redis_conn.publish::<_, _, ()>(CH_SIGNALS, bytes).await {
+                    error!(
+                        "❌ [scanner] Failed to publish signal {} to {}: {}",
+                        sig.signal_id, CH_SIGNALS, e
+                    );
+                } else {
+                    info!(
+                        "📡 [scanner] Signal {} | wf={} | {} {} @ {:.6} | SL={:?} | TPs={}",
+                        sig.signal_id,
+                        sig.workflow_id,
+                        sig.side,
+                        sig.symbol,
+                        sig.price,
+                        sig.suggested_sl,
+                        sig.suggested_tps.len()
+                    );
+                }
+            }
+            Err(e) => error!("❌ [scanner] Failed to bincode-encode signal: {}", e),
         }
 
         // Durable async handoff to `db_worker` via Redis Stream for PostgreSQL `signals` persistence

@@ -363,6 +363,10 @@ pub enum WatcherRoute {
         bot_id: String,
         #[serde(default)]
         user_id: String,
+        #[serde(default)]
+        exchange: String,
+        #[serde(default)]
+        has_execution: bool,
         entry_workflow_id: String,
     },
     /// Final Watcher stage dispatches directly to `executor` via `zb:pub:exec:intents`.

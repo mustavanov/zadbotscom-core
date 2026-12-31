@@ -783,6 +783,8 @@ async fn sync_active_execution_bots(
                 routes.entry(s.clone()).or_default().push(WatcherRoute::FunnelSetup {
                     bot_id: bot_id.clone(),
                     user_id: b.user_id.clone(),
+                    exchange: b.exchange.clone(),
+                    has_execution: exec.is_some(),
                     entry_workflow_id: primary_entry.clone(),
                 });
             }
