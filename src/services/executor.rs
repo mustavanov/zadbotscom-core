@@ -2864,7 +2864,7 @@ async fn maybe_trigger_global_stop_loss(
     )
     .await;
 
-    emit_db_event(
+    push_db_event(
         redis_conn,
         serde_json::json!({
             "type": "BOT_STATUS_CHANGED",

@@ -1145,7 +1145,7 @@ pub async fn run() {
                         reason,
                     }) => {
                         let now_sec = chrono::Utc::now().timestamp();
-                        if reason.starts_with("GLOBAL_STOP_LOSS") {
+                        if let Some(reason_str) = reason.as_deref().filter(|r| r.starts_with("GLOBAL_STOP_LOSS")) {
                             if let Some(pool) = &pg_pool {
                                 if let Ok(bid_uuid) = Uuid::parse_str(&bot_id) {
                                     let _ = sqlx::query(
@@ -1163,14 +1163,14 @@ pub async fn run() {
                                 .arg("*")
                                 .query_async(&mut conn)
                                 .await;
-                            let parts: Vec<&str> = reason.split(':').collect();
+                            let parts: Vec<&str> = reason_str.split(':').collect();
                             let pnl_str = parts.get(1).copied().unwrap_or("0");
                             let lim_str = parts.get(2).copied().unwrap_or("0");
                             let mode_str = parts.get(3).copied().unwrap_or("PAUSE_ONLY");
                             tg_dispatcher.notify(
                                 &user_id,
                                 "botAlerts",
-                                Some(&format!("global_sl:{}", bot_id)),
+                                Some(format!("global_sl:{}", bot_id)),
                                 60,
                                 format!(
                                     "🛑 <b>Global Stop-Loss Triggered</b>\n\nBot: <code>{}</code>\nNet PnL: <b>${} USDT</b> (Limit: -${} USDT)\nAction: <b>{}</b>\n\nBot has been paused automatically.",
