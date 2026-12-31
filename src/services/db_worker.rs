@@ -1038,9 +1038,22 @@ pub async fn run() {
     // client_order_id -> (user_id, trade_id, bot_id, symbol)
     let mut order_ctx: HashMap<String, (String, String, String, String)> = HashMap::new();
     if let Some(pool) = &pg_pool {
-        if let Ok(rows) = sqlx::query_as::<_, (Uuid, String)>("SELECT id, user_id FROM bots")
-            .fetch_all(pool)
-            .await
+        // Ensure PostgreSQL partial indexes exist so hot queries (ACTIVE bots, OPEN/PENDING trades & orders)
+        // stay sub-millisecond regardless of how many ARCHIVED bots or CLOSED historical trades accumulate.
+        for ddl in [
+            "CREATE INDEX IF NOT EXISTS idx_bots_active_partial ON bots (user_id, id) WHERE status = 'ACTIVE'",
+            "CREATE INDEX IF NOT EXISTS idx_trades_open_partial ON trades (user_id, bot_id, opened_at DESC) WHERE status IN ('OPEN', 'PENDING')",
+            "CREATE INDEX IF NOT EXISTS idx_orders_open_partial ON orders (bot_id, trade_id, created_at DESC) WHERE status IN ('PENDING', 'NEW', 'PARTIALLY_FILLED')",
+        ] {
+            if let Err(e) = sqlx::query(ddl).execute(pool).await {
+                warn!("⚠️ [db_worker] Partial index ensure warning: {}", e);
+            }
+        }
+        if let Ok(rows) = sqlx::query_as::<_, (Uuid, String)>(
+            "SELECT id, user_id FROM bots WHERE status <> 'ARCHIVED'",
+        )
+        .fetch_all(pool)
+        .await
         {
             for (bid, uid) in rows {
                 bot_owners.insert(bid.to_string(), uid);
@@ -2239,9 +2252,11 @@ pub async fn run() {
         if last_mem_prune.elapsed() >= Duration::from_secs(900) {
             last_mem_prune = Instant::now();
             if let Some(pool) = &pg_pool {
-                if let Ok(rows) = sqlx::query_as::<_, (Uuid,)>("SELECT id FROM bots")
-                    .fetch_all(pool)
-                    .await
+                if let Ok(rows) = sqlx::query_as::<_, (Uuid,)>(
+                    "SELECT id FROM bots WHERE status <> 'ARCHIVED'",
+                )
+                .fetch_all(pool)
+                .await
                 {
                     let live: std::collections::HashSet<String> =
                         rows.into_iter().map(|(id,)| id.to_string()).collect();
