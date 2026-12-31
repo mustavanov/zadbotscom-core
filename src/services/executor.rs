@@ -1920,37 +1920,80 @@ async fn handle_external_reconcile(
     }
 }
 
+/// In-memory per-symbol open-trade cache (2s TTL + instant invalidation on any fill/exit/force-close/rearm).
+/// Eliminates per-tick Redis `SMEMBERS` + `HGET` RTT during high-frequency price updates while staying 100% drift-proof.
+type OpenTradesCache = DashMap<String, (std::time::Instant, Vec<LiveTrade>)>;
+
 async fn check_open_trades_for_symbol(
     sym: &str,
     closed_tf: Option<TimeframeId>,
     bots: &DashMap<String, CompiledBotExec>,
     market: &DashMap<String, MarketSnap>,
     active_trade_symbols: &DashSet<String>,
+    open_trades_cache: &OpenTradesCache,
     redis_conn: &mut redis::aio::ConnectionManager,
 ) {
-    // O(1) zero-Redis fast path: skip SMEMBERS on 1,700+ ticks/sec when no trade is open on `sym`.
+    // O(1) zero-Redis fast path: skip on 1,700+ ticks/sec when no trade is open on `sym`.
     if !active_trade_symbols.contains(sym) {
         return;
     }
-    let members: Vec<String> = redis_conn
-        .smembers(key_live_trades_by_sym(sym))
-        .await
-        .unwrap_or_default();
-    if members.is_empty() {
-        active_trade_symbols.remove(sym);
-        return;
-    }
+
+    let cached_trades: Option<Vec<LiveTrade>> = open_trades_cache.get(sym).and_then(|entry| {
+        if entry.0.elapsed() < Duration::from_secs(2) {
+            Some(entry.1.clone())
+        } else {
+            None
+        }
+    });
+
+    let trades_for_sym: Vec<LiveTrade> = if let Some(list) = cached_trades {
+        list
+    } else {
+        let members: Vec<String> = redis_conn
+            .smembers(key_live_trades_by_sym(sym))
+            .await
+            .unwrap_or_default();
+        if members.is_empty() {
+            active_trade_symbols.remove(sym);
+            open_trades_cache.remove(sym);
+            return;
+        }
+        let mut loaded = Vec::with_capacity(members.len());
+        for m in members {
+            let Some((b_id, t_id)) = m.split_once(':') else {
+                continue;
+            };
+            if let Ok(Some(bytes)) = redis_conn
+                .hget::<_, _, Option<Vec<u8>>>(key_live_trades(b_id), t_id)
+                .await
+            {
+                if let Ok(t) = decode_bin::<LiveTrade>(&bytes) {
+                    loaded.push(t);
+                }
+            }
+        }
+        if loaded.is_empty() {
+            active_trade_symbols.remove(sym);
+            open_trades_cache.remove(sym);
+            return;
+        }
+        open_trades_cache.insert(sym.to_string(), (std::time::Instant::now(), loaded.clone()));
+        loaded
+    };
+
     let Some(snap_ref) = market.get(sym) else {
         return;
     };
     let snap = snap_ref.clone();
     drop(snap_ref);
     let now_sec = chrono::Utc::now().timestamp();
+    let mut cache_dirty = false;
 
-    for m in members {
-        let Some((bot_id, trade_id)) = m.split_once(':') else {
-            continue;
-        };
+    for mut trade in trades_for_sym {
+        let bot_id_owned = trade.bot_id.clone();
+        let trade_id_owned = trade.trade_id.clone();
+        let bot_id = bot_id_owned.as_str();
+        let trade_id = trade_id_owned.as_str();
         let Some(bot_ref) = bots.get(bot_id) else {
             continue;
         };
@@ -1959,24 +2002,13 @@ async fn check_open_trades_for_symbol(
         };
         drop(bot_ref);
 
-        let raw: Option<Vec<u8>> = redis_conn
-            .hget(key_live_trades(bot_id), trade_id)
-            .await
-            .ok()
-            .flatten();
-        let Some(bytes) = raw else {
-            continue;
-        };
-        let Ok(mut trade) = decode_bin::<LiveTrade>(&bytes) else {
-            continue;
-        };
-
         let prev_trailing_active = trade.trailing_activated;
         let prev_floor = trade.trailing_floor_price;
         let prev_peak = trade.peak_price;
         let decision = evaluate_exit_decision(&mut trade, &exit_plan, &snap, closed_tf, now_sec);
 
         if let Some(dec) = decision {
+            cache_dirty = true;
             // Atomic Redis lock so duplicate ticks can NEVER double-sell
             let acquired: Option<String> = redis::cmd("SET")
                 .arg(key_close_lock(trade_id))
@@ -2170,6 +2202,7 @@ async fn check_open_trades_for_symbol(
             || trade.trailing_floor_price != prev_floor
             || (trade.peak_price - prev_peak).abs() > 1e-12
         {
+            cache_dirty = true;
             // Persist updated peak / trailing floor back to Redis
             if let Ok(nb) = encode_bin(&trade) {
                 let _: redis::RedisResult<()> = redis_conn
@@ -2253,6 +2286,10 @@ async fn check_open_trades_for_symbol(
                 }
             }
         }
+    }
+
+    if cache_dirty {
+        open_trades_cache.remove(sym);
     }
 }
 
@@ -2682,6 +2719,7 @@ async fn hydrate_active_trade_symbols(
     bots: &DashMap<String, CompiledBotExec>,
     active_trade_symbols: &DashSet<String>,
 ) {
+    let mut fresh: std::collections::HashSet<String> = std::collections::HashSet::new();
     let bot_ids: Vec<String> = bots.iter().map(|e| e.key().clone()).collect();
     for bot_id in bot_ids {
         let Ok(raw_trades) = redis_conn
@@ -2693,13 +2731,15 @@ async fn hydrate_active_trade_symbols(
         for (_, tbytes) in raw_trades {
             if let Ok(trade) = decode_bin::<LiveTrade>(&tbytes) {
                 if trade.status == "OPEN" {
-                    active_trade_symbols.insert(
-                        trade.symbol.to_uppercase().trim_end_matches("USDT").to_string(),
-                    );
+                    let sym = trade.symbol.to_uppercase().trim_end_matches("USDT").to_string();
+                    active_trade_symbols.insert(sym.clone());
+                    fresh.insert(sym);
                 }
             }
         }
     }
+    // Atomically prune any stale symbols that no longer have an OPEN trade across active bots
+    active_trade_symbols.retain(|sym| fresh.contains(sym));
 }
 
 pub async fn run() {
@@ -2735,12 +2775,14 @@ pub async fn run() {
 
     // Durable Redis Stream consumer for FillEvents (`zb:xstream:exec:fills`) — zero missed fills on restart.
     // IMPORTANT: Uses its own dedicated Redis connection so `XREADGROUP BLOCK` NEVER stalls `cmd_conn`.
+    let open_trades_cache: Arc<OpenTradesCache> = Arc::new(DashMap::new());
     {
         let f_client = client.clone();
         let mut ack_conn = cmd_conn.clone();
         let bots_f = Arc::clone(&bots);
         let market_f = Arc::clone(&market);
         let active_syms_f = Arc::clone(&active_trade_symbols);
+        let cache_f = Arc::clone(&open_trades_cache);
         tokio::spawn(async move {
             const GRP: &str = "executors";
             const CONSUMER: &str = "executor_1";
@@ -2777,6 +2819,7 @@ pub async fn run() {
                         for (entry_id, bytes) in entries {
                             if let Ok(fill) = decode_bin::<FillEvent>(&bytes) {
                                 if fill.v == WIRE_VERSION {
+                                    let sym_up = fill.symbol.to_uppercase().trim_end_matches("USDT").to_string();
                                     handle_fill_event(
                                         fill,
                                         &bots_f,
@@ -2785,6 +2828,7 @@ pub async fn run() {
                                         &mut ack_conn,
                                     )
                                     .await;
+                                    cache_f.remove(&sym_up);
                                 }
                             }
                             acked.push(entry_id);
@@ -2806,22 +2850,114 @@ pub async fn run() {
         });
     }
 
+    // Dedicated Priority Command PubSub task: isolates Force-Close, Buy Intents, External Reconcile,
+    // and config reloads from high-frequency market ticks (eliminates head-of-line blocking!).
+    {
+        let p_client = client.clone();
+        let mut p_cmd_conn = cmd_conn.clone();
+        let bots_p = Arc::clone(&bots);
+        let market_p = Arc::clone(&market);
+        let active_syms_p = Arc::clone(&active_trade_symbols);
+        let cache_p = Arc::clone(&open_trades_cache);
+        tokio::spawn(async move {
+            loop {
+                let mut pubsub = match p_client.get_async_pubsub().await {
+                    Ok(p) => p,
+                    Err(e) => {
+                        error!("❌ [executor] Priority PubSub connect failed: {}. Retrying in 2s...", e);
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        continue;
+                    }
+                };
+                for ch in [
+                    CH_BOTS_EXEC_UPDATED,
+                    CH_BILLING_CONFIG_UPDATED,
+                    CH_EXECUTION_INTENTS,
+                    CH_FORCE_CLOSE,
+                    CH_EXTERNAL_RECONCILE,
+                ] {
+                    let _ = pubsub.subscribe(ch).await;
+                }
+                info!("⚡ [executor] Dedicated Priority Command PubSub active (Force-Close / Intents / Config)");
+                let mut stream = pubsub.on_message();
+                let mut limit_sweep_iv = tokio::time::interval(Duration::from_secs(5));
+                limit_sweep_iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+                loop {
+                    let msg = tokio::select! {
+                        _ = limit_sweep_iv.tick() => {
+                            sweep_expired_limit_orders(&bots_p, &mut p_cmd_conn).await;
+                            continue;
+                        }
+                        maybe_msg = stream.next() => match maybe_msg {
+                            Some(m) => m,
+                            None => break,
+                        }
+                    };
+                    let ch = msg.get_channel_name();
+                    let payload = msg.get_payload_bytes();
+
+                    if ch == CH_BOTS_EXEC_UPDATED {
+                        load_all_bot_execs(&mut p_cmd_conn, &bots_p).await;
+                        hydrate_active_trade_symbols(&mut p_cmd_conn, &bots_p, &active_syms_p).await;
+                        rearm_open_trades_for_bots(&bots_p, &market_p, &mut p_cmd_conn).await;
+                        cache_p.clear();
+                        continue;
+                    }
+                    if ch == CH_BILLING_CONFIG_UPDATED {
+                        if let Some(cfg) = load_billing_config(&mut p_cmd_conn).await {
+                            info!(
+                                "🔄 [executor] Hot-reloaded billing config | tiers={} | enforce={}",
+                                cfg.exec_fee_tiers.len(),
+                                cfg.enforce_credits
+                            );
+                            set_live_billing_config(Some(cfg));
+                        } else {
+                            set_live_billing_config(None);
+                            warn!("⛔ [executor] zb:billing:config cleared — fail-closed for new entries!");
+                        }
+                        continue;
+                    }
+                    if ch == CH_EXECUTION_INTENTS {
+                        if let Ok(intent) = decode_bin::<BotSignalIntent>(payload) {
+                            if intent.v == WIRE_VERSION {
+                                let sym_up = intent.symbol.to_uppercase().trim_end_matches("USDT").to_string();
+                                handle_signal_intent(intent, &bots_p, &market_p, &mut p_cmd_conn).await;
+                                cache_p.remove(&sym_up);
+                            }
+                        }
+                        continue;
+                    }
+                    if ch == CH_FORCE_CLOSE {
+                        handle_force_close(payload, &market_p, &mut p_cmd_conn).await;
+                        cache_p.clear();
+                        continue;
+                    }
+                    if ch == CH_EXTERNAL_RECONCILE {
+                        handle_external_reconcile(payload, &market_p, &active_syms_p, &mut p_cmd_conn).await;
+                        cache_p.clear();
+                        continue;
+                    }
+                }
+
+                warn!("⚠️ [executor] Priority PubSub disconnected. Reconnecting in 2s...");
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        });
+    }
+
+    // Dedicated Market-Data PubSub loop (high-frequency price ticks, klines, and indicator frames)
     loop {
         let mut pubsub = match client.get_async_pubsub().await {
             Ok(p) => p,
             Err(e) => {
-                error!("❌ [executor] PubSub connect failed: {}. Retrying in 2s...", e);
+                error!("❌ [executor] Market PubSub connect failed: {}. Retrying in 2s...", e);
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 continue;
             }
         };
 
         for ch in [
-            CH_BOTS_EXEC_UPDATED,
-            CH_BILLING_CONFIG_UPDATED,
-            CH_EXECUTION_INTENTS,
-            CH_FORCE_CLOSE,
-            CH_EXTERNAL_RECONCILE,
             CH_PRICE_UPDATES,
             CH_KLINES_CLOSED,
             CH_INDEX_UPDATES,
@@ -2830,59 +2966,10 @@ pub async fn run() {
         }
 
         let mut stream = pubsub.on_message();
-        let mut limit_sweep_iv = tokio::time::interval(Duration::from_secs(5));
-        limit_sweep_iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
-        loop {
-            let msg = tokio::select! {
-                _ = limit_sweep_iv.tick() => {
-                    sweep_expired_limit_orders(&bots, &mut cmd_conn).await;
-                    continue;
-                }
-                maybe_msg = stream.next() => match maybe_msg {
-                    Some(m) => m,
-                    None => break,
-                }
-            };
+        while let Some(msg) = stream.next().await {
             let ch = msg.get_channel_name();
             let payload = msg.get_payload_bytes();
 
-            if ch == CH_BOTS_EXEC_UPDATED {
-                load_all_bot_execs(&mut cmd_conn, &bots).await;
-                hydrate_active_trade_symbols(&mut cmd_conn, &bots, &active_trade_symbols).await;
-                rearm_open_trades_for_bots(&bots, &market, &mut cmd_conn).await;
-                continue;
-            }
-            if ch == CH_BILLING_CONFIG_UPDATED {
-                if let Some(cfg) = load_billing_config(&mut cmd_conn).await {
-                    info!(
-                        "🔄 [executor] Hot-reloaded billing config | tiers={} | enforce={}",
-                        cfg.exec_fee_tiers.len(),
-                        cfg.enforce_credits
-                    );
-                    set_live_billing_config(Some(cfg));
-                } else {
-                    set_live_billing_config(None);
-                    warn!("⛔ [executor] zb:billing:config cleared — fail-closed for new entries!");
-                }
-                continue;
-            }
-            if ch == CH_EXECUTION_INTENTS {
-                if let Ok(intent) = decode_bin::<BotSignalIntent>(payload) {
-                    if intent.v == WIRE_VERSION {
-                        handle_signal_intent(intent, &bots, &market, &mut cmd_conn).await;
-                    }
-                }
-                continue;
-            }
-            if ch == CH_FORCE_CLOSE {
-                handle_force_close(payload, &market, &mut cmd_conn).await;
-                continue;
-            }
-            if ch == CH_EXTERNAL_RECONCILE {
-                handle_external_reconcile(payload, &market, &active_trade_symbols, &mut cmd_conn).await;
-                continue;
-            }
             if ch == CH_PRICE_UPDATES {
                 if let Ok(tick) = decode_bin::<PriceTick>(payload) {
                     let sym = tick.symbol.to_uppercase().trim_end_matches("USDT").to_string();
@@ -2898,6 +2985,7 @@ pub async fn run() {
                         &bots,
                         &market,
                         &active_trade_symbols,
+                        &open_trades_cache,
                         &mut cmd_conn,
                     )
                     .await;
@@ -2917,6 +3005,7 @@ pub async fn run() {
                         &bots,
                         &market,
                         &active_trade_symbols,
+                        &open_trades_cache,
                         &mut cmd_conn,
                     )
                     .await;
@@ -2939,6 +3028,7 @@ pub async fn run() {
                         &bots,
                         &market,
                         &active_trade_symbols,
+                        &open_trades_cache,
                         &mut cmd_conn,
                     )
                     .await;
@@ -2946,7 +3036,7 @@ pub async fn run() {
             }
         }
 
-        warn!("⚠️ [executor] PubSub disconnected. Reconnecting in 2s...");
+        warn!("⚠️ [executor] Market PubSub disconnected. Reconnecting in 2s...");
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
 }

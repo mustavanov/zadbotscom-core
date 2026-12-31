@@ -1329,35 +1329,76 @@ pub async fn run() {
     let cooldowns: DashMap<(String, String, String), i64> = DashMap::new();
     let signal_latch: DashMap<(String, String, String, String), bool> = DashMap::new();
 
-    let mut pubsub = match client.get_async_pubsub().await {
-        Ok(ps) => ps,
-        Err(e) => {
-            error!("❌ [scanner] Redis PubSub connection failed: {}", e);
-            return;
-        }
-    };
+    // Resilient reconnect loop with dedicated Priority Control PubSub + Market Data PubSub
+    // (`biased;` select guarantees hot-reloads never queue behind market ticks!)
+    loop {
+        let mut ctrl_pubsub = match client.get_async_pubsub().await {
+            Ok(ps) => ps,
+            Err(e) => {
+                error!("❌ [scanner] Control PubSub connect failed: {}. Retrying in 2s...", e);
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                continue;
+            }
+        };
+        let mut mkt_pubsub = match client.get_async_pubsub().await {
+            Ok(ps) => ps,
+            Err(e) => {
+                error!("❌ [scanner] Market PubSub connect failed: {}. Retrying in 2s...", e);
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                continue;
+            }
+        };
 
-    let channels = [
-        CH_WORKFLOWS_COMPILED,
-        CH_BOTS_EXEC_UPDATED,
-        CH_BILLING_CONFIG_UPDATED,
-        CH_PRICE_UPDATES,
-        CH_FAST_DEPTH,
-        CH_KLINES_CLOSED,
-        CH_INDEX_UPDATES,
-    ];
-    for ch in channels {
-        if let Err(e) = pubsub.subscribe(ch).await {
-            error!("❌ [scanner] Failed to subscribe to {}: {}", ch, e);
-            return;
+        let ctrl_channels = [
+            CH_WORKFLOWS_COMPILED,
+            CH_BOTS_EXEC_UPDATED,
+            CH_BILLING_CONFIG_UPDATED,
+        ];
+        let mkt_channels = [
+            CH_PRICE_UPDATES,
+            CH_FAST_DEPTH,
+            CH_KLINES_CLOSED,
+            CH_INDEX_UPDATES,
+        ];
+        let mut sub_ok = true;
+        for ch in ctrl_channels {
+            if let Err(e) = ctrl_pubsub.subscribe(ch).await {
+                error!("❌ [scanner] Failed to subscribe to {}: {}", ch, e);
+                sub_ok = false;
+                break;
+            }
         }
-    }
-    info!("📡 [scanner] Subscribed to {:?}", channels);
+        if sub_ok {
+            for ch in mkt_channels {
+                if let Err(e) = mkt_pubsub.subscribe(ch).await {
+                    error!("❌ [scanner] Failed to subscribe to {}: {}", ch, e);
+                    sub_ok = false;
+                    break;
+                }
+            }
+        }
+        if !sub_ok {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            continue;
+        }
+        info!("📡 [scanner] Subscribed (split control={:?} | market={:?})", ctrl_channels, mkt_channels);
 
-    let mut msg_stream = pubsub.on_message();
-    while let Some(msg) = msg_stream.next().await {
-        let ch = msg.get_channel_name();
-        let payload = msg.get_payload_bytes();
+        let mut ctrl_stream = ctrl_pubsub.on_message();
+        let mut mkt_stream = mkt_pubsub.on_message();
+        loop {
+            let msg = tokio::select! {
+                biased;
+                maybe_ctrl = ctrl_stream.next() => match maybe_ctrl {
+                    Some(m) => m,
+                    None => break,
+                },
+                maybe_mkt = mkt_stream.next() => match maybe_mkt {
+                    Some(m) => m,
+                    None => break,
+                },
+            };
+            let ch = msg.get_channel_name();
+            let payload = msg.get_payload_bytes();
 
         if ch == CH_BOTS_EXEC_UPDATED {
             bot_routes = load_bot_routes(&mut redis_conn).await;
@@ -1519,6 +1560,10 @@ pub async fn run() {
                 }
             }
         }
+        }
+
+        warn!("⚠️ [scanner] PubSub disconnected. Reconnecting in 2s...");
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
     }
 }
 

@@ -471,14 +471,6 @@ pub async fn run() {
     let cooldowns: DashMap<(String, String, String), i64> = DashMap::new();
     let signal_latch: DashMap<(String, String, String, String), bool> = DashMap::new();
 
-    let mut pubsub = match client.get_async_pubsub().await {
-        Ok(p) => p,
-        Err(e) => {
-            error!("❌ [entry_scanner] Redis pubsub error: {}", e);
-            return;
-        }
-    };
-
     if let Some(init_bill) = load_billing_config(&mut cmd_conn).await {
         LIVE_ENFORCE_CREDITS.store(init_bill.enforce_credits, Ordering::Relaxed);
         LIVE_BILLING_READY.store(true, Ordering::Relaxed);
@@ -488,57 +480,107 @@ pub async fn run() {
         warn!("⛔ [entry_scanner] zb:billing:config not set in Admin — fail-closed until published!");
     }
 
-    for ch in [
-        CH_BOTS_ENTRY_UPDATED,
-        CH_BILLING_CONFIG_UPDATED,
-        CH_FUNNEL_SETUP,
-        CH_PRICE_UPDATES,
-        CH_FAST_DEPTH,
-        CH_KLINES_CLOSED,
-        CH_INDEX_UPDATES,
-    ] {
-        if let Err(e) = pubsub.subscribe(ch).await {
-            error!("❌ [entry_scanner] Subscribe {} failed: {}", ch, e);
-            return;
-        }
-    }
-
-    let mut stream = pubsub.on_message();
-    let mut expiry_interval = tokio::time::interval(std::time::Duration::from_secs(30));
-
+    // Resilient reconnect loop with dedicated Priority Control/Funnel PubSub + Market Data PubSub
+    // (`biased;` select guarantees CH_FUNNEL_SETUP & reloads never queue behind market ticks!)
     loop {
-        tokio::select! {
-            _ = expiry_interval.tick() => {
-                let now_ms = chrono::Utc::now().timestamp_millis();
-                let expired: Vec<(String, String)> = armed
-                    .iter()
-                    .filter_map(|((bot_id, sym), setup)| {
-                        let ttl = bindings.get(bot_id).map(|b| b.setup_ttl_secs).unwrap_or(3600);
-                        if now_ms - setup.armed_at_ms > ttl * 1000 {
-                            Some((bot_id.clone(), sym.clone()))
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-                for (bot_id, sym) in expired {
-                    remove_armed_mem(&bot_id, &sym, &mut armed, &mut armed_by_symbol);
-                    let _: redis::RedisResult<()> = redis::cmd("HDEL")
-                        .arg(key_funnel_active(&bot_id))
-                        .arg(&sym)
-                        .query_async(&mut cmd_conn)
-                        .await;
+        let mut ctrl_pubsub = match client.get_async_pubsub().await {
+            Ok(p) => p,
+            Err(e) => {
+                error!("❌ [entry_scanner] Control PubSub connect failed: {}. Retrying in 2s...", e);
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                continue;
+            }
+        };
+        let mut mkt_pubsub = match client.get_async_pubsub().await {
+            Ok(p) => p,
+            Err(e) => {
+                error!("❌ [entry_scanner] Market PubSub connect failed: {}. Retrying in 2s...", e);
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                continue;
+            }
+        };
+
+        let mut sub_ok = true;
+        for ch in [
+            CH_BOTS_ENTRY_UPDATED,
+            CH_BILLING_CONFIG_UPDATED,
+            CH_FUNNEL_SETUP,
+        ] {
+            if let Err(e) = ctrl_pubsub.subscribe(ch).await {
+                error!("❌ [entry_scanner] Subscribe {} failed: {}", ch, e);
+                sub_ok = false;
+                break;
+            }
+        }
+        if sub_ok {
+            for ch in [
+                CH_PRICE_UPDATES,
+                CH_FAST_DEPTH,
+                CH_KLINES_CLOSED,
+                CH_INDEX_UPDATES,
+            ] {
+                if let Err(e) = mkt_pubsub.subscribe(ch).await {
+                    error!("❌ [entry_scanner] Subscribe {} failed: {}", ch, e);
+                    sub_ok = false;
+                    break;
                 }
             }
-            maybe_msg = stream.next() => {
-                let Some(msg) = maybe_msg else {
-                    warn!("⚠️ [entry_scanner] PubSub stream ended; exiting");
-                    break;
-                };
-                let ch = msg.get_channel_name();
-                let payload = msg.get_payload_bytes();
+        }
+        if !sub_ok {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            continue;
+        }
+        info!("📡 [entry_scanner] Subscribed (split control/funnel + market data)");
 
-                match ch {
+        let mut ctrl_stream = ctrl_pubsub.on_message();
+        let mut mkt_stream = mkt_pubsub.on_message();
+        let mut expiry_interval = tokio::time::interval(std::time::Duration::from_secs(30));
+
+        loop {
+            let msg = tokio::select! {
+                biased;
+                maybe_ctrl = ctrl_stream.next() => match maybe_ctrl {
+                    Some(m) => m,
+                    None => {
+                        warn!("⚠️ [entry_scanner] Control PubSub stream ended; reconnecting...");
+                        break;
+                    }
+                },
+                _ = expiry_interval.tick() => {
+                    let now_ms = chrono::Utc::now().timestamp_millis();
+                    let expired: Vec<(String, String)> = armed
+                        .iter()
+                        .filter_map(|((bot_id, sym), setup)| {
+                            let ttl = bindings.get(bot_id).map(|b| b.setup_ttl_secs).unwrap_or(3600);
+                            if now_ms - setup.armed_at_ms > ttl * 1000 {
+                                Some((bot_id.clone(), sym.clone()))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    for (bot_id, sym) in expired {
+                        remove_armed_mem(&bot_id, &sym, &mut armed, &mut armed_by_symbol);
+                        let _: redis::RedisResult<()> = redis::cmd("HDEL")
+                            .arg(key_funnel_active(&bot_id))
+                            .arg(&sym)
+                            .query_async(&mut cmd_conn)
+                            .await;
+                    }
+                    continue;
+                }
+                maybe_mkt = mkt_stream.next() => match maybe_mkt {
+                    Some(m) => m,
+                    None => {
+                        warn!("⚠️ [entry_scanner] Market PubSub stream ended; reconnecting...");
+                        break;
+                    }
+                },
+            };
+            let ch = msg.get_channel_name();
+            let payload = msg.get_payload_bytes();
+
+            match ch {
                     CH_BOTS_ENTRY_UPDATED => {
                         bindings = load_entry_bindings(&mut cmd_conn).await;
                         entry_wfs = load_entry_workflows(&mut cmd_conn).await;
@@ -551,6 +593,12 @@ pub async fn run() {
                         for (bid, sym) in stale_keys {
                             remove_armed_mem(&bid, &sym, &mut armed, &mut armed_by_symbol);
                         }
+                        // Prune cooldowns & signal latches for removed/inactive entry workflows
+                        let now_sec = chrono::Utc::now().timestamp();
+                        cooldowns.retain(|(wf_id, _, _), &mut last_sec| {
+                            entry_wfs.contains_key(wf_id) && (now_sec - last_sec) < 86_400
+                        });
+                        signal_latch.retain(|(_, wf_id, _, _), _| entry_wfs.contains_key(wf_id));
                         hydrate_armed_setups(&mut cmd_conn, &bindings, &mut armed, &mut armed_by_symbol).await;
                         info!(
                             "🔄 [entry_scanner] Reloaded {} binding(s), {} entry workflow(s), {} armed setup(s)",
@@ -720,9 +768,10 @@ pub async fn run() {
                         }
                     }
                     _ => {}
-                }
             }
         }
+
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
     }
 }
 

@@ -2,7 +2,7 @@ use crate::crypto::{decrypt_credential_envelope, hmac_sha256_hex, CredentialEnve
 use crate::wire::{
     decode_bin, encode_bin, key_cred_envelope, key_price, xack_ids, xadd_bin, xadd_json,
     xgroup_ensure, xread_group_bytes, FillEvent, PriceTick, SymbolFilter, TransporterCommand,
-    CH_BOTS_EXEC_UPDATED, KEY_EXCHANGE_FILTERS_BINANCE, KEY_QUEUE_TRANSPORTER, STREAM_DB_EVENTS,
+    CH_BOTS_EXEC_UPDATED, KEY_EXCHANGE_FILTERS_BINANCE, STREAM_DB_EVENTS,
     STREAM_DB_MAXLEN, STREAM_EXEC_FILLS, STREAM_EXEC_MAXLEN, STREAM_TRANSPORTER_CMD, WIRE_VERSION,
 };
 use dashmap::DashMap;
@@ -256,7 +256,10 @@ struct DemoRestingOrder {
     qty: Option<f64>,
     quote_qty: Option<f64>,
     limit_price: f64,
+    created_at: std::time::Instant,
 }
+
+const DEMO_RESTING_ORDER_MAX_AGE_SECS: u64 = 86_400;
 
 type DemoOrderBook = Arc<DashMap<String, DemoRestingOrder>>;
 
@@ -379,6 +382,7 @@ async fn execute_demo_order(
                         qty,
                         quote_qty,
                         limit_price: lp,
+                        created_at: std::time::Instant::now(),
                     },
                 );
                 info!(
@@ -988,6 +992,15 @@ pub async fn run() {
                 let snapshot: Vec<DemoRestingOrder> =
                     db_match.iter().map(|e| e.value().clone()).collect();
                 for ord in snapshot {
+                    if ord.created_at.elapsed().as_secs() >= DEMO_RESTING_ORDER_MAX_AGE_SECS {
+                        if db_match.remove(&ord.client_order_id).is_some() {
+                            warn!(
+                                "🧹 [transporter:demo] Evicted stale resting LIMIT GTC {} {} (age >= 24h) | cid={}",
+                                ord.side, ord.symbol, ord.client_order_id
+                            );
+                        }
+                        continue;
+                    }
                     let Some(tick) = fetch_live_binance_tick(&mut match_conn, &ord.symbol).await else {
                         continue;
                     };
@@ -1023,38 +1036,6 @@ pub async fn run() {
                             Some(ord.limit_price),
                         )
                         .await;
-                    }
-                }
-            }
-        });
-    }
-
-    {
-        let q_client = client.clone();
-        let nonblock_q = cmd_conn.clone();
-        let egress_q = egress.clone();
-        let cache_q = cred_cache.clone();
-        let demo_q = demo_book.clone();
-        tokio::spawn(async move {
-            let Ok(mut q_conn) = q_client.get_connection_manager().await else {
-                return;
-            };
-            loop {
-                let item: Option<(String, Vec<u8>)> = redis::cmd("BRPOP")
-                    .arg(KEY_QUEUE_TRANSPORTER)
-                    .arg(5)
-                    .query_async(&mut q_conn)
-                    .await
-                    .unwrap_or(None);
-                if let Some((_, bytes)) = item {
-                    if let Ok(cmd) = decode_bin::<TransporterCommand>(&bytes) {
-                        let c_conn = nonblock_q.clone();
-                        let eg = egress_q.clone();
-                        let cc = cache_q.clone();
-                        let db = demo_q.clone();
-                        tokio::spawn(async move {
-                            execute_command(cmd, eg, cc, db, c_conn).await;
-                        });
                     }
                 }
             }

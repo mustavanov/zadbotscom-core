@@ -1061,6 +1061,7 @@ pub async fn run() {
     let mut pending_logs: HashMap<String, Vec<Document>> = HashMap::new();
     let mut pending_log_count: usize = 0;
     let mut last_log_flush = Instant::now();
+    let mut last_mem_prune = Instant::now();
     let mut log_seq: u64 = 0;
 
     if let Some(pool) = &pg_pool {
@@ -2197,6 +2198,24 @@ pub async fn run() {
                 tokio::time::sleep(Duration::from_secs(2)).await;
             }
         }
+
+        // Periodic 15-minute memory hygiene: prune deleted bots from `bot_owners`
+        // and expired timestamps from `livestats_debounce` (runs under both busy and idle load).
+        if last_mem_prune.elapsed() >= Duration::from_secs(900) {
+            last_mem_prune = Instant::now();
+            if let Some(pool) = &pg_pool {
+                if let Ok(rows) = sqlx::query_as::<_, (Uuid,)>("SELECT id FROM bots")
+                    .fetch_all(pool)
+                    .await
+                {
+                    let live: std::collections::HashSet<String> =
+                        rows.into_iter().map(|(id,)| id.to_string()).collect();
+                    bot_owners.retain(|bid, _| live.contains(bid));
+                }
+            }
+            let mut guard = livestats_debounce.lock().await;
+            guard.retain(|_, ts| ts.elapsed() < Duration::from_secs(300));
+        }
     }
 }
 
@@ -2283,6 +2302,7 @@ fn spawn_refresh_listing_livestats(
         for (lid, owner_id, cands) in matched {
             {
                 let mut guard = debounce.lock().await;
+                guard.retain(|_, ts| ts.elapsed() < Duration::from_secs(300));
                 if let Some(last) = guard.get(&lid) {
                     if last.elapsed() < Duration::from_secs(60) {
                         continue;
