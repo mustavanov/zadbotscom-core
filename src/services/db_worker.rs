@@ -266,6 +266,8 @@ enum DbEventEnvelope {
         side: String,
         entry_price: f64,
         notional_usdt: f64,
+        #[serde(default)]
+        watcher_workflow_id: Option<String>,
         opened_at: i64,
     },
     #[serde(rename = "TRADE_OPENED")]
@@ -1800,6 +1802,7 @@ pub async fn run() {
                             side,
                             entry_price,
                             notional_usdt,
+                            watcher_workflow_id,
                             opened_at,
                         }) => {
                             bot_owners.insert(bot_id.clone(), user_id.clone());
@@ -1809,13 +1812,17 @@ pub async fn run() {
                             );
                             if let (Ok(tid), Ok(bid)) = (Uuid::parse_str(&trade_id), Uuid::parse_str(&bot_id)) {
                                 let cid = cred_id.as_deref().and_then(|s| Uuid::parse_str(s).ok());
+                                let meta_json = match watcher_workflow_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                                    Some(wf_id) => serde_json::json!({ "watcherWorkflowId": wf_id }),
+                                    None => serde_json::json!({}),
+                                };
                                 let _ = sqlx::query(
                                     r#"
                                     INSERT INTO trades (
                                         id, bot_id, user_id, credential_id, exchange, symbol, side,
-                                        status, entry_price, notional_usdt, opened_at
+                                        status, entry_price, notional_usdt, meta, opened_at
                                     )
-                                    VALUES ($1,$2,$3,$4,$5,$6,$7,'PENDING',$8,$9,$10)
+                                    VALUES ($1,$2,$3,$4,$5,$6,$7,'PENDING',$8,$9,$10,$11)
                                     ON CONFLICT (id) DO NOTHING
                                     "#,
                                 )
@@ -1828,6 +1835,7 @@ pub async fn run() {
                                 .bind(&side)
                                 .bind(entry_price)
                                 .bind(notional_usdt)
+                                .bind(&meta_json)
                                 .bind(opened_at)
                                 .execute(pool)
                                 .await;
@@ -1842,6 +1850,7 @@ pub async fn run() {
                                     "status": "PENDING",
                                     "entryPrice": entry_price,
                                     "notionalUsdt": notional_usdt,
+                                    "meta": &meta_json,
                                     "openedAt": opened_at,
                                 });
                                 ws_hub.publish_to_user(&user_id, ws_msg.to_string());

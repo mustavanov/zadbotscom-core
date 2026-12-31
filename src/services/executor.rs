@@ -989,6 +989,7 @@ async fn handle_signal_intent(
             "side": side,
             "entry_price": live_trade.entry_price,
             "notional_usdt": size_usdt,
+            "watcher_workflow_id": intent.watcher_workflow_id,
             "opened_at": now_sec
         }),
     )
