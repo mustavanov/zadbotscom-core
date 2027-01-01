@@ -979,6 +979,7 @@ pub fn evaluate_watcher(
                 let base_price = state.mid_price(trigger_tf).unwrap_or(0.0);
                 let bid_px = state.price.as_ref().map(|p| p.bid).unwrap_or(base_price);
                 let ask_px = state.price.as_ref().map(|p| p.ask).unwrap_or(base_price);
+                let tf_label = trigger_tf.map(|t| t.as_str()).unwrap_or("tick");
                 let rendered = message
                     .replace("{{ symbol }}", symbol)
                     .replace("{{symbol}}", symbol)
@@ -990,6 +991,10 @@ pub fn evaluate_watcher(
                     .replace("{{ask}}", &format!("{:.6}", ask_px))
                     .replace("{{ exchange }}", &exchange.to_uppercase())
                     .replace("{{exchange}}", &exchange.to_uppercase())
+                    .replace("{{ timeframe }}", tf_label)
+                    .replace("{{timeframe}}", tf_label)
+                    .replace("{{ tf }}", tf_label)
+                    .replace("{{tf}}", tf_label)
                     .replace("{{ workflow }}", &wf.workflow_id)
                     .replace("{{workflow}}", &wf.workflow_id);
                 signals.push(SignalEvent {
