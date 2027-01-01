@@ -2836,11 +2836,19 @@ async fn maybe_trigger_global_stop_loss(
         return;
     }
 
-    // Immediately pull bot from active execution memory & Redis so zero new buys can fire
+    // Immediately pull bot from active execution memory & Redis so zero new buys can fire,
+    // and set a 5m Redis tombstone so `workflow_parser` cannot resurrect it while `db_worker` commits PAUSED.
     bots.remove(&bot.bot_id);
     let _: redis::RedisResult<()> = redis::cmd("HDEL")
         .arg(KEY_BOTS_EXEC)
         .arg(&bot.bot_id)
+        .query_async(redis_conn)
+        .await;
+    let _: redis::RedisResult<()> = redis::cmd("SET")
+        .arg(format!("zb:bot:gsl_paused:{}", bot.bot_id))
+        .arg("1")
+        .arg("EX")
+        .arg(300)
         .query_async(redis_conn)
         .await;
 

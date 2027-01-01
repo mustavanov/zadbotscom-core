@@ -716,9 +716,21 @@ async fn sync_active_execution_bots(
     let mut entry_wf_ids: HashSet<String> = HashSet::new();
     let mut exec_wf_ids: HashSet<String> = HashSet::new();
     let mut active_cred_ids: HashSet<uuid::Uuid> = HashSet::new();
+    let mut gsl_paused_bots: HashSet<String> = HashSet::new();
 
     for b in &bots {
         let bot_id = b.id.to_string();
+        // Never resurrect a bot that `executor` just paused via Global Stop-Loss while `db_worker` is committing
+        let gsl_tombstone: bool = redis::cmd("EXISTS")
+            .arg(format!("zb:bot:gsl_paused:{}", bot_id))
+            .query_async::<i64>(redis_conn)
+            .await
+            .unwrap_or(0)
+            > 0;
+        if gsl_tombstone {
+            gsl_paused_bots.insert(bot_id);
+            continue;
+        }
         let setup_ids = extract_bot_wf_ids(
             &b.config,
             "setupWorkflowIds",
@@ -928,13 +940,16 @@ async fn sync_active_execution_bots(
     // 4. Write `zb:bots:exec` + initialize per-bot wallet caps + prune inactive bots
     let mut live_bot_ids: HashSet<String> = HashSet::new();
     for b in &bots {
+        let bot_id = b.id.to_string();
+        if gsl_paused_bots.contains(&bot_id) {
+            continue;
+        }
         let Some(ewf) = b.execution_workflow_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
             continue;
         };
         let Some(exec_ir) = compiled_execs.get(ewf) else {
             continue;
         };
-        let bot_id = b.id.to_string();
         let max_capital_cap_usdt = b
             .config
             .get("maxCapitalUsdt")

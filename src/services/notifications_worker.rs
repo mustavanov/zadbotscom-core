@@ -208,8 +208,8 @@ async fn dispatch_telegram(
         "parse_mode": "HTML",
         "disable_web_page_preview": true,
     });
-    if let Err(e) = http.post(&url).json(&body).timeout(Duration::from_secs(6)).send().await {
-        warn!("⚠️ [notifications_worker] Telegram send failed for user={}: {}", ev.user_id, e);
+    if let Err(e) = http.post(&url).json(&body).timeout(Duration::from_secs(10)).send().await {
+        warn!("⚠️ [notifications_worker] Telegram send failed for user={}: {}", ev.user_id, e.without_url());
     }
 }
 
