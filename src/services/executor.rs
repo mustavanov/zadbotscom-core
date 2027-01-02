@@ -679,7 +679,56 @@ async fn handle_signal_intent(
     } else {
         1.0
     };
-    let size_usdt = (bot.base_trade_size_usdt * mult).min(bot.max_capital_cap_usdt);
+    let allocated_now: f64 = redis_conn
+        .hget::<_, _, Option<String>>(key_bot_wallet(&bot.bot_id), "allocated_usdt")
+        .await
+        .ok()
+        .flatten()
+        .and_then(|s| s.parse::<f64>().ok())
+        .unwrap_or(0.0)
+        .max(0.0);
+    let remaining_budget = (bot.max_capital_cap_usdt - allocated_now).max(0.0);
+    let liq_usd = intent
+        .max_safe_notional_usdt
+        .filter(|v| v.is_finite() && *v > 0.0);
+    let liq_cap = liq_usd.map(|d| d * (entry.liquidity_cap_pct / 100.0));
+    let base_target = match entry.sizing_mode {
+        crate::workflow::exec_ir::EntrySizingMode::BotDefault => {
+            (bot.base_trade_size_usdt * mult).min(bot.max_capital_cap_usdt)
+        }
+        crate::workflow::exec_ir::EntrySizingMode::PctOfBudget => {
+            (bot.max_capital_cap_usdt * (entry.sizing_pct / 100.0) * mult)
+                .min(bot.max_capital_cap_usdt)
+        }
+        crate::workflow::exec_ir::EntrySizingMode::LiquidityCapped => {
+            let desired = (bot.base_trade_size_usdt * mult).min(bot.max_capital_cap_usdt);
+            match liq_cap {
+                Some(cap) => desired.min(cap),
+                None => desired,
+            }
+        }
+        crate::workflow::exec_ir::EntrySizingMode::MaxSafeLiquidity => match liq_cap {
+            Some(cap) => remaining_budget.min(cap),
+            None => (bot.base_trade_size_usdt * mult).min(remaining_budget),
+        },
+    };
+    let min_sz = entry.min_trade_size_usdt.max(10.0);
+    if base_target < min_sz {
+        crate::wire::emit_bot_log(
+            redis_conn,
+            &bot.bot_id,
+            "EXEC",
+            "WARN",
+            &intent.symbol,
+            format!(
+                "Skipped entry — dynamic size ${:.2} below min ${:.2} (order-book depth={:?})",
+                base_target, min_sz, liq_usd
+            ),
+        )
+        .await;
+        return;
+    }
+    let size_usdt = base_target.min(bot.max_capital_cap_usdt);
     let sym_field = format!("open:{}", intent.symbol.to_uppercase());
 
     // MERGE_AVERAGE (Classic Blended DCA): honor Entry Workflow's `merge_position` when

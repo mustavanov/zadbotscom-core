@@ -179,6 +179,7 @@ async fn emit_entry_signal(
             suggested_sl: sig.suggested_sl,
             suggested_tps: sig.suggested_tps.clone(),
             ts_ms: chrono::Utc::now().timestamp_millis(),
+            max_safe_notional_usdt: sig.max_safe_notional_usdt,
         };
         if let Ok(ibytes) = encode_bin(&intent) {
             let _: redis::RedisResult<()> = redis_conn

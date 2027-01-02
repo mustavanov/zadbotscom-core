@@ -345,6 +345,9 @@ pub struct SignalEvent {
     #[serde(default)]
     pub alert_message: Option<String>,
     pub emitted_at: i64,
+    /// Order-book ask-side liquidity snapshot (USD) at signal emission time (never alters signal).
+    #[serde(default)]
+    pub max_safe_notional_usdt: Option<f64>,
 }
 
 /// Exchange precision & notional filter cached from `/api/v3/exchangeInfo`.
@@ -448,6 +451,9 @@ pub struct BotSignalIntent {
     pub suggested_sl: Option<f64>,
     pub suggested_tps: Vec<SignalTarget>,
     pub ts_ms: i64,
+    /// Order-book ask-side liquidity snapshot (USD) carried from scanner for dynamic sizing.
+    #[serde(default)]
+    pub max_safe_notional_usdt: Option<f64>,
 }
 
 /// Command dispatched from pure-Redis `executor` to `transporter` (the sole Exchange HTTP caller).

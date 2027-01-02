@@ -544,6 +544,11 @@ pub fn evaluate_watcher(
                     indicators,
                     alert_message: None,
                     emitted_at: now_sec,
+                    max_safe_notional_usdt: state
+                        .depth
+                        .as_ref()
+                        .map(|d| d.ask_depth_usd)
+                        .filter(|v| v.is_finite() && *v > 0.0),
                 });
                 for &nxt in &node.next_main {
                     queue.push_back(nxt);
@@ -646,6 +651,11 @@ pub fn evaluate_watcher(
                     indicators: Vec::new(),
                     alert_message: None,
                     emitted_at: now_sec,
+                    max_safe_notional_usdt: state
+                        .depth
+                        .as_ref()
+                        .map(|d| d.ask_depth_usd)
+                        .filter(|v| v.is_finite() && *v > 0.0),
                 });
                 for &nxt in &node.next_main {
                     queue.push_back(nxt);
@@ -749,6 +759,11 @@ pub fn evaluate_watcher(
                     indicators: Vec::new(),
                     alert_message: None,
                     emitted_at: now_sec,
+                    max_safe_notional_usdt: state
+                        .depth
+                        .as_ref()
+                        .map(|d| d.ask_depth_usd)
+                        .filter(|v| v.is_finite() && *v > 0.0),
                 });
                 for &nxt in &node.next_main {
                     queue.push_back(nxt);
@@ -886,6 +901,11 @@ pub fn evaluate_watcher(
                             indicators: Vec::new(),
                             alert_message: None,
                             emitted_at: now_sec,
+                            max_safe_notional_usdt: state
+                                .depth
+                                .as_ref()
+                                .map(|d| d.ask_depth_usd)
+                                .filter(|v| v.is_finite() && *v > 0.0),
                         });
                     }
                 }
@@ -955,6 +975,11 @@ pub fn evaluate_watcher(
                             indicators: Vec::new(),
                             alert_message: None,
                             emitted_at: now_sec,
+                            max_safe_notional_usdt: state
+                                .depth
+                                .as_ref()
+                                .map(|d| d.ask_depth_usd)
+                                .filter(|v| v.is_finite() && *v > 0.0),
                         });
                     }
                 }
@@ -1018,6 +1043,11 @@ pub fn evaluate_watcher(
                     indicators: Vec::new(),
                     alert_message: Some(rendered),
                     emitted_at: now_sec,
+                    max_safe_notional_usdt: state
+                        .depth
+                        .as_ref()
+                        .map(|d| d.ask_depth_usd)
+                        .filter(|v| v.is_finite() && *v > 0.0),
                 });
             }
         }
@@ -1317,6 +1347,7 @@ async fn publish_signals(
                             suggested_sl: sig.suggested_sl,
                             suggested_tps: sig.suggested_tps.clone(),
                             ts_ms: now_ms,
+                            max_safe_notional_usdt: sig.max_safe_notional_usdt,
                         };
                         if let Ok(ibytes) = encode_bin(&intent) {
                             let _: redis::RedisResult<()> = redis_conn
