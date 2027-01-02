@@ -1,0 +1,84 @@
+name: Build & Publish Core Engine to R2
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: build-core-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout core-engine
+        uses: actions/checkout@v4
+        with:
+          path: core-engine
+
+      - name: Checkout workflow-ir (sibling crate)
+        uses: actions/checkout@v4
+        with:
+          repository: mustavanov/zadbotscom-workflows-shared
+          token: ${{ secrets.GH_READ_WORKFLOW_IR_TOKEN }}
+          path: workflow-ir
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core-engine
+
+      - name: Build release binary
+        working-directory: core-engine
+        run: cargo build --release --bin core
+
+      - name: Package tarball + manifest
+        id: pkg
+        run: |
+          mkdir -p dist
+          cp core-engine/target/release/core dist/core
+          tar -czf latest.tar.gz -C dist core
+          SHA256=$(sha256sum latest.tar.gz | awk '{print $1}')
+          SHORT_SHA="${GITHUB_SHA::7}"
+          MSG=$(git -C core-engine log -1 --pretty=%s | tr '"' "'" | head -c 140)
+          cat <<EOF > manifest.json
+          {
+            "target": "core",
+            "sha": "$SHORT_SHA",
+            "fullSha": "$GITHUB_SHA",
+            "sha256": "$SHA256",
+            "builtAt": $(date +%s),
+            "commitMsg": "$MSG",
+            "sizeBytes": $(stat -c%s latest.tar.gz)
+          }
+          EOF
+          echo "short_sha=$SHORT_SHA" >> "$GITHUB_OUTPUT"
+          echo "msg=$MSG" >> "$GITHUB_OUTPUT"
+
+      - name: Upload to private Cloudflare R2
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_RELEASES_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_RELEASES_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+        run: |
+          ENDPOINT="${{ secrets.R2_ENDPOINT }}"
+          BUCKET="${{ secrets.R2_RELEASES_BUCKET }}"
+          aws s3 cp latest.tar.gz "s3://${BUCKET}/core/latest.tar.gz" --endpoint-url "$ENDPOINT"
+          aws s3 cp manifest.json "s3://${BUCKET}/core/manifest.json" --endpoint-url "$ENDPOINT" --content-type application/json
+
+      - name: Notify Dedicated Ops Telegram Bot
+        env:
+          OPS_TG_BOT_TOKEN: ${{ secrets.OPS_TG_BOT_TOKEN }}
+          OPS_TG_CHAT_ID: ${{ secrets.OPS_TG_CHAT_ID }}
+        run: |
+          if [ -n "$OPS_TG_BOT_TOKEN" ] && [ -n "$OPS_TG_CHAT_ID" ]; then
+            TEXT=$(printf "📦 <b>Build Ready: core-engine</b>\nCommit: <code>%s</code>\nMsg: %s" "${{ steps.pkg.outputs.short_sha }}" "${{ steps.pkg.outputs.msg }}")
+            curl -sS -X POST "https://api.telegram.org/bot${OPS_TG_BOT_TOKEN}/sendMessage" \
+              -H "Content-Type: application/json" \
+              -d "$(jq -n --arg chat_id "$OPS_TG_CHAT_ID" --arg text "$TEXT" '{chat_id: $chat_id, text: $text, parse_mode: "HTML", reply_markup: {inline_keyboard: [[{text: "🚀 Deploy Core Now", callback_data: "deploy:core"}, {text: "📊 Status", callback_data: "status"}]]}}')" > /dev/null
+          fi
