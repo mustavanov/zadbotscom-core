@@ -2052,15 +2052,39 @@ pub async fn run() {
                             closed_at,
                         }) => {
                             if let Ok(tid) = Uuid::parse_str(&trade_id) {
-                                // Never keep unexecuted zero-qty FAILED trade rows in Postgres;
-                                // remove the transient PENDING row (cascades rejected orders) —
-                                // the rejection reason is already recorded in Bot Logs & live toast.
-                                let _ = sqlx::query(
+                                // Never keep unexecuted zero-qty FAILED/CANCELED trade rows in Postgres;
+                                // explicitly remove child orders first (in case the live DB FK lacks ON DELETE CASCADE),
+                                // then remove the transient PENDING trade row. If DELETE fails for any reason,
+                                // fall back to marking the trade CANCELED so it never stays stuck in PENDING.
+                                if let Err(e) = sqlx::query(
+                                    "DELETE FROM orders WHERE trade_id=$1 AND EXISTS (SELECT 1 FROM trades WHERE id=$1 AND status='PENDING' AND qty=0)",
+                                )
+                                .bind(tid)
+                                .execute(pool)
+                                .await
+                                {
+                                    warn!("⚠️ [db_worker] Failed to delete orders for pending trade {}: {}", trade_id, e);
+                                }
+                                if let Err(e) = sqlx::query(
                                     "DELETE FROM trades WHERE id=$1 AND status='PENDING' AND qty=0",
                                 )
                                 .bind(tid)
                                 .execute(pool)
-                                .await;
+                                .await
+                                {
+                                    warn!("⚠️ [db_worker] Failed to delete pending trade {} ({}); falling back to CANCELED", trade_id, e);
+                                    if let Err(e2) = sqlx::query(
+                                        "UPDATE trades SET status='CANCELED', exit_reason=$2, closed_at=$3 WHERE id=$1 AND status='PENDING'",
+                                    )
+                                    .bind(tid)
+                                    .bind(&reason)
+                                    .bind(closed_at)
+                                    .execute(pool)
+                                    .await
+                                    {
+                                        warn!("⚠️ [db_worker] Fallback CANCELED update also failed for {}: {}", trade_id, e2);
+                                    }
+                                }
                                 if let Some((uid, bid, sym)) = trade_ctx.remove(&trade_id) {
                                     let ws_msg = serde_json::json!({
                                         "type": "TRADE_FAILED",

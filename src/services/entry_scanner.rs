@@ -15,8 +15,17 @@ use std::collections::{HashMap, HashSet};
 use std::env;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tracing::{error, info, warn};
+use std::time::{Duration, Instant};
+use tracing::{debug, error, info, warn};
 use uuid::Uuid;
+
+/// Minimum interval between live-price tick evaluations for the same symbol.
+/// Latest price is always stored immediately; throttling only gates repeated
+/// tick-mode Entry Watcher scans so high-frequency pairs (BTC/SOL/ETH) don't burn CPU.
+const TICK_EVAL_THROTTLE_MS: u128 = 250;
+/// Short in-memory cache TTL for positive credit checks & bot-at-capacity checks.
+const CREDIT_OK_CACHE_SECS: u64 = 5;
+const CAPACITY_CACHE_SECS: u64 = 2;
 
 static LIVE_BILLING_READY: AtomicBool = AtomicBool::new(false);
 static LIVE_ENFORCE_CREDITS: AtomicBool = AtomicBool::new(true);
@@ -139,7 +148,7 @@ async fn emit_entry_signal(
             if let Err(e) = redis_conn.publish::<_, _, ()>(CH_SIGNALS, bytes).await {
                 error!("❌ [entry_scanner] Failed to publish CH_SIGNALS: {}", e);
             } else {
-                info!(
+                debug!(
                     "🎯 [entry_scanner] ENTRY SIGNAL {} {} @ {:.6} (setup={:.6}) | bot={} wf={} exec={}",
                     sig.side,
                     sig.symbol,
@@ -208,13 +217,16 @@ async fn emit_entry_signal(
 async fn evaluate_armed_for_symbol(
     sym: &str,
     trigger_kind: TriggerEventKind,
-    state: &SymbolState,
+    state: &mut SymbolState,
     bindings: &HashMap<String, EntryBotBinding>,
     entry_wfs: &HashMap<String, Arc<CompiledWatcher>>,
     armed: &mut HashMap<(String, String), ArmedSetup>,
     armed_by_symbol: &mut HashMap<String, HashSet<String>>,
     cooldowns: &DashMap<(String, String, String), i64>,
     signal_latch: &DashMap<(String, String, String, String), bool>,
+    credit_ok_cache: &mut HashMap<String, Instant>,
+    cap_blocked_cache: &mut HashMap<(String, String), Instant>,
+    signals_emitted_counter: &mut u64,
     redis_conn: &mut redis::aio::ConnectionManager,
 ) {
     let Some(bot_ids) = armed_by_symbol.get(sym).cloned() else {
@@ -223,24 +235,29 @@ async fn evaluate_armed_for_symbol(
 
     let now_ms = chrono::Utc::now().timestamp_millis();
     let now_sec = now_ms / 1000;
+    let now_inst = Instant::now();
 
     for bot_id in bot_ids {
         let Some(binding) = bindings.get(&bot_id) else {
             remove_armed_mem(&bot_id, sym, armed, armed_by_symbol);
             continue;
         };
-        let Some(setup) = armed.get(&(bot_id.clone(), sym.to_string())).cloned() else {
-            continue;
-        };
-
         let entry_wf_ids = binding.all_entry_workflow_ids();
         if entry_wf_ids.is_empty() {
             continue;
         }
 
+        // Fast-path check before touching ArmedSetup or SymbolState:
+        // verify expiry & check if ANY attached Entry Watcher matches `trigger_kind`.
+        let (setup_armed_at_ms, setup_price) = match armed.get(&(bot_id.clone(), sym.to_string())) {
+            Some(s) => (s.armed_at_ms, s.setup_price),
+            None => continue,
+        };
+
         // Compute the longest Watch Expiry TTL across attached Entry Watchers so we don't expire
         // an armed setup before all attached Entry Watchers have had their full window.
         let mut max_ttl_secs = binding.setup_ttl_secs;
+        let mut any_trigger_matches = false;
         for ewf_id in &entry_wf_ids {
             if let Some(wf) = entry_wfs.get(ewf_id) {
                 if let CompiledTrigger::WatchSignal { ttl_secs, .. } = &wf.trigger {
@@ -248,20 +265,32 @@ async fn evaluate_armed_for_symbol(
                         max_ttl_secs = *ttl_secs;
                     }
                 }
+                if !any_trigger_matches && wf.symbols.matches(sym) {
+                    any_trigger_matches = matches!(
+                        (trigger_kind, &wf.trigger),
+                        (TriggerEventKind::Tick, CompiledTrigger::WatchSignal { check_tf: None, .. })
+                            | (TriggerEventKind::Tick, CompiledTrigger::PriceTick { .. })
+                            | (TriggerEventKind::CandleClose(_), CompiledTrigger::WatchSignal { check_tf: Some(_), .. })
+                            | (TriggerEventKind::CandleClose(_), CompiledTrigger::CandleClose { .. })
+                            | (TriggerEventKind::IndexFrame(_), CompiledTrigger::WatchSignal { .. })
+                            | (TriggerEventKind::IndexFrame(_), CompiledTrigger::CandleClose { .. })
+                            | (TriggerEventKind::IndexFrame(_), CompiledTrigger::PriceTick { .. })
+                    );
+                }
             }
         }
-        if now_ms - setup.armed_at_ms > max_ttl_secs * 1000 {
+        if now_ms - setup_armed_at_ms > max_ttl_secs * 1000 {
             remove_armed_mem(&bot_id, sym, armed, armed_by_symbol);
             let _: redis::RedisResult<()> = redis::cmd("HDEL")
                 .arg(key_funnel_active(&bot_id))
                 .arg(sym)
                 .query_async(redis_conn)
                 .await;
-            info!(
+            debug!(
                 "⌛ [entry_scanner] Expired armed setup {} for bot={} (age={}s > ttl={}s)",
                 sym,
                 bot_id,
-                (now_ms - setup.armed_at_ms) / 1000,
+                (now_ms - setup_armed_at_ms) / 1000,
                 max_ttl_secs
             );
             let exp_ev = serde_json::json!({
@@ -273,6 +302,16 @@ async fn evaluate_armed_for_symbol(
             });
             xadd_json(redis_conn, STREAM_DB_EVENTS, STREAM_DB_MAXLEN, &exp_ev.to_string()).await;
             continue;
+        }
+        if !any_trigger_matches {
+            continue;
+        }
+
+        // Inject `watch.price` + `watch.entry1..N` in-place (ZERO SymbolState::clone()!)
+        state.setup_price = Some(setup_price);
+        state.watch_entries.clear();
+        if let Some(s) = armed.get(&(bot_id.clone(), sym.to_string())) {
+            state.watch_entries.extend(s.entries.iter().map(|e| e.entry_price));
         }
 
         let mut setup_consumed = false;
@@ -296,7 +335,7 @@ async fn evaluate_armed_for_symbol(
                 } => (*ttl_secs, *multi_entry_mode),
                 _ => (binding.setup_ttl_secs, MultiEntryMode::SingleEntry),
             };
-            if now_ms - setup.armed_at_ms > effective_ttl_secs * 1000 {
+            if now_ms - setup_armed_at_ms > effective_ttl_secs * 1000 {
                 continue;
             }
 
@@ -335,15 +374,10 @@ async fn evaluate_armed_for_symbol(
                 _ => continue,
             };
 
-            // Inject `watch.price` + unlimited `watch.entry1..N` into SymbolState
-            let mut armed_state = state.clone();
-            armed_state.setup_price = Some(setup.setup_price);
-            armed_state.watch_entries = setup.entries.iter().map(|e| e.entry_price).collect();
-
             let signals = evaluate_watcher(
                 wf,
                 sym,
-                &armed_state,
+                state,
                 trigger_tf,
                 now_sec,
                 cooldowns,
@@ -356,32 +390,47 @@ async fn evaluate_armed_for_symbol(
                     warn!("⛔ [entry_scanner] Blocked entry signal for {} — zb:billing:config not set in Admin", sym);
                     continue;
                 }
-                // Hard credit gate for Entry Scanner (no credits = no run)
+                // Hard credit gate for Entry Scanner (no credits = no run), with 5s positive cache
                 if LIVE_ENFORCE_CREDITS.load(Ordering::Relaxed) && !binding.user_id.is_empty() {
-                    let bal_micro: i64 = redis_conn
-                        .hget(KEY_CREDITS, &binding.user_id)
-                        .await
-                        .unwrap_or(0);
-                    if bal_micro <= 0 {
-                        if crate::wire::emit_insufficient_credits_log(
-                            redis_conn,
-                            &bot_id,
-                            "ENTRY",
-                            sym,
-                            "Insufficient credits — entry signal skipped. Top up credits in Billing.",
-                        )
-                        .await
-                        {
-                            warn!(
-                                "💳 [entry_scanner] Bot {} skipped {} — insufficient credits ({} micro-USD)",
-                                bot_id, sym, bal_micro
-                            );
+                    let cached_ok = credit_ok_cache
+                        .get(&binding.user_id)
+                        .map(|t| now_inst.duration_since(*t) < Duration::from_secs(CREDIT_OK_CACHE_SECS))
+                        .unwrap_or(false);
+                    if !cached_ok {
+                        let bal_micro: i64 = redis_conn
+                            .hget(KEY_CREDITS, &binding.user_id)
+                            .await
+                            .unwrap_or(0);
+                        if bal_micro <= 0 {
+                            if crate::wire::emit_insufficient_credits_log(
+                                redis_conn,
+                                &bot_id,
+                                "ENTRY",
+                                sym,
+                                "Insufficient credits — entry signal skipped. Top up credits in Billing.",
+                            )
+                            .await
+                            {
+                                warn!(
+                                    "💳 [entry_scanner] Bot {} skipped {} — insufficient credits ({} micro-USD)",
+                                    bot_id, sym, bal_micro
+                                );
+                            }
+                            continue;
                         }
-                        continue;
+                        credit_ok_cache.insert(binding.user_id.clone(), now_inst);
                     }
                 }
                 if multi_entry_mode == MultiEntryMode::SingleEntry {
                     if let Some(first_sig) = signals.into_iter().next() {
+                        let cap_key = (bot_id.clone(), sym.to_string());
+                        if !first_sig.merge_position {
+                            if let Some(ts) = cap_blocked_cache.get(&cap_key) {
+                                if now_inst.duration_since(*ts) < Duration::from_secs(CAPACITY_CACHE_SECS) {
+                                    continue;
+                                }
+                            }
+                        }
                         if crate::wire::is_exec_bot_at_capacity(
                             redis_conn,
                             &bot_id,
@@ -390,10 +439,14 @@ async fn evaluate_armed_for_symbol(
                         )
                         .await
                         {
+                            if !first_sig.merge_position {
+                                cap_blocked_cache.insert(cap_key, now_inst);
+                            }
                             continue;
                         }
                         // Consume setup immediately so 1 Watch -> 1 Buy Signal
                         setup_consumed = true;
+                        let setup_snapshot = armed.get(&(bot_id.clone(), sym.to_string())).cloned();
                         remove_armed_mem(&bot_id, sym, armed, armed_by_symbol);
                         let _: redis::RedisResult<()> = redis::cmd("HDEL")
                             .arg(key_funnel_active(&bot_id))
@@ -419,11 +472,25 @@ async fn evaluate_armed_for_symbol(
                             "ts": now_sec
                         });
                         xadd_json(redis_conn, STREAM_USAGE_EVENTS, STREAM_USAGE_MAXLEN, &usage_ev.to_string()).await;
-                        emit_entry_signal(first_sig, binding, &setup, redis_conn).await;
+                        if let Some(setup_snap) = setup_snapshot {
+                            emit_entry_signal(first_sig, binding, &setup_snap, redis_conn).await;
+                            *signals_emitted_counter += 1;
+                        }
                     }
                 } else {
                     // Multi-Entry / Grid / DCA mode: keep symbol armed until TTL expires
+                    let Some(setup_snap) = armed.get(&(bot_id.clone(), sym.to_string())).cloned() else {
+                        continue;
+                    };
                     for sig in signals {
+                        let cap_key = (bot_id.clone(), sym.to_string());
+                        if !sig.merge_position {
+                            if let Some(ts) = cap_blocked_cache.get(&cap_key) {
+                                if now_inst.duration_since(*ts) < Duration::from_secs(CAPACITY_CACHE_SECS) {
+                                    continue;
+                                }
+                            }
+                        }
                         if crate::wire::is_exec_bot_at_capacity(
                             redis_conn,
                             &bot_id,
@@ -432,6 +499,9 @@ async fn evaluate_armed_for_symbol(
                         )
                         .await
                         {
+                            if !sig.merge_position {
+                                cap_blocked_cache.insert(cap_key, now_inst);
+                            }
                             continue;
                         }
                         let usage_ev = serde_json::json!({
@@ -445,11 +515,15 @@ async fn evaluate_armed_for_symbol(
                             "ts": now_sec
                         });
                         xadd_json(redis_conn, STREAM_USAGE_EVENTS, STREAM_USAGE_MAXLEN, &usage_ev.to_string()).await;
-                        emit_entry_signal(sig, binding, &setup, redis_conn).await;
+                        emit_entry_signal(sig, binding, &setup_snap, redis_conn).await;
+                        *signals_emitted_counter += 1;
                     }
                 }
             }
         }
+
+        state.setup_price = None;
+        state.watch_entries.clear();
     }
 }
 
@@ -493,10 +567,16 @@ pub async fn run() {
         armed.len()
     );
 
-    let market_state: HashMap<String, SymbolState> = HashMap::new();
-    let mut market_state = market_state;
+    let mut market_state: HashMap<String, SymbolState> = HashMap::new();
     let cooldowns: DashMap<(String, String, String), i64> = DashMap::new();
     let signal_latch: DashMap<(String, String, String, String), bool> = DashMap::new();
+    let mut last_tick_eval: HashMap<String, Instant> = HashMap::new();
+    let mut credit_ok_cache: HashMap<String, Instant> = HashMap::new();
+    let mut cap_blocked_cache: HashMap<(String, String), Instant> = HashMap::new();
+    let mut hb_armed_events: u64 = 0;
+    let mut hb_signals_emitted: u64 = 0;
+    let mut hb_ticks_evaluated: u64 = 0;
+    let mut hb_ticks_throttled: u64 = 0;
 
     if let Some(init_bill) = load_billing_config(&mut cmd_conn).await {
         LIVE_ENFORCE_CREDITS.store(init_bill.enforce_credits, Ordering::Relaxed);
@@ -562,6 +642,7 @@ pub async fn run() {
         let mut ctrl_stream = ctrl_pubsub.on_message();
         let mut mkt_stream = mkt_pubsub.on_message();
         let mut expiry_interval = tokio::time::interval(std::time::Duration::from_secs(30));
+        let mut hb_tick_count: u64 = 0;
 
         loop {
             let msg = tokio::select! {
@@ -593,6 +674,27 @@ pub async fn run() {
                             .arg(&sym)
                             .query_async(&mut cmd_conn)
                             .await;
+                    }
+                    // Prune stale throttle/cache maps
+                    let now_inst = Instant::now();
+                    credit_ok_cache.retain(|_, t| now_inst.duration_since(*t) < Duration::from_secs(CREDIT_OK_CACHE_SECS));
+                    cap_blocked_cache.retain(|_, t| now_inst.duration_since(*t) < Duration::from_secs(CAPACITY_CACHE_SECS));
+                    hb_tick_count += 1;
+                    if hb_tick_count % 2 == 0 {
+                        info!(
+                            "💓 [entry_scanner] 60s stats | bots={} armed={} syms={} | armed_ev={} signals={} ticks_eval={} ticks_throttled={}",
+                            bindings.len(),
+                            armed.len(),
+                            armed_by_symbol.len(),
+                            hb_armed_events,
+                            hb_signals_emitted,
+                            hb_ticks_evaluated,
+                            hb_ticks_throttled,
+                        );
+                        hb_armed_events = 0;
+                        hb_signals_emitted = 0;
+                        hb_ticks_evaluated = 0;
+                        hb_ticks_throttled = 0;
                     }
                     continue;
                 }
@@ -664,7 +766,8 @@ pub async fn run() {
                                         "SELL".to_string(),
                                     ));
                                 }
-                                info!(
+                                hb_armed_events += 1;
+                                debug!(
                                     "🔫 [entry_scanner] Armed {} @ {:.6} for bot={} (entry_wf={})",
                                     sym,
                                     setup.setup_price,
@@ -695,7 +798,7 @@ pub async fn run() {
                                     .insert(binding.bot_id.clone());
 
                                 // Evaluate immediately if we already have a live market snapshot for `sym`
-                                if let Some(st) = market_state.get(&sym) {
+                                if let Some(st) = market_state.get_mut(&sym) {
                                     evaluate_armed_for_symbol(
                                         &sym,
                                         TriggerEventKind::Tick,
@@ -706,6 +809,9 @@ pub async fn run() {
                                         &mut armed_by_symbol,
                                         &cooldowns,
                                         &signal_latch,
+                                        &mut credit_ok_cache,
+                                        &mut cap_blocked_cache,
+                                        &mut hb_signals_emitted,
                                         &mut cmd_conn,
                                     )
                                     .await;
@@ -720,20 +826,33 @@ pub async fn run() {
                             st.exchange = tick.exchange.clone();
                             st.price = Some(tick);
                             if armed_by_symbol.contains_key(&sym) {
-                                let snap = st.clone();
-                                evaluate_armed_for_symbol(
-                                    &sym,
-                                    TriggerEventKind::Tick,
-                                    &snap,
-                                    &bindings,
-                                    &entry_wfs,
-                                    &mut armed,
-                                    &mut armed_by_symbol,
-                                    &cooldowns,
-                                    &signal_latch,
-                                    &mut cmd_conn,
-                                )
-                                .await;
+                                let now_inst = Instant::now();
+                                let throttled = last_tick_eval
+                                    .get(&sym)
+                                    .map(|prev| now_inst.duration_since(*prev).as_millis() < TICK_EVAL_THROTTLE_MS)
+                                    .unwrap_or(false);
+                                if throttled {
+                                    hb_ticks_throttled += 1;
+                                } else {
+                                    last_tick_eval.insert(sym.clone(), now_inst);
+                                    hb_ticks_evaluated += 1;
+                                    evaluate_armed_for_symbol(
+                                        &sym,
+                                        TriggerEventKind::Tick,
+                                        st,
+                                        &bindings,
+                                        &entry_wfs,
+                                        &mut armed,
+                                        &mut armed_by_symbol,
+                                        &cooldowns,
+                                        &signal_latch,
+                                        &mut credit_ok_cache,
+                                        &mut cap_blocked_cache,
+                                        &mut hb_signals_emitted,
+                                        &mut cmd_conn,
+                                    )
+                                    .await;
+                                }
                             }
                         }
                     }
@@ -752,17 +871,19 @@ pub async fn run() {
                             st.exchange = ev.exchange.clone();
                             st.klines.insert(ev.tf, ev.bar);
                             if armed_by_symbol.contains_key(&sym) {
-                                let snap = st.clone();
                                 evaluate_armed_for_symbol(
                                     &sym,
                                     TriggerEventKind::CandleClose(ev.tf),
-                                    &snap,
+                                    st,
                                     &bindings,
                                     &entry_wfs,
                                     &mut armed,
                                     &mut armed_by_symbol,
                                     &cooldowns,
                                     &signal_latch,
+                                    &mut credit_ok_cache,
+                                    &mut cap_blocked_cache,
+                                    &mut hb_signals_emitted,
                                     &mut cmd_conn,
                                 )
                                 .await;
@@ -779,17 +900,19 @@ pub async fn run() {
                                 st.prev_frames.insert(tf, prev);
                             }
                             if armed_by_symbol.contains_key(&sym) {
-                                let snap = st.clone();
                                 evaluate_armed_for_symbol(
                                     &sym,
                                     TriggerEventKind::IndexFrame(tf),
-                                    &snap,
+                                    st,
                                     &bindings,
                                     &entry_wfs,
                                     &mut armed,
                                     &mut armed_by_symbol,
                                     &cooldowns,
                                     &signal_latch,
+                                    &mut credit_ok_cache,
+                                    &mut cap_blocked_cache,
+                                    &mut hb_signals_emitted,
                                     &mut cmd_conn,
                                 )
                                 .await;

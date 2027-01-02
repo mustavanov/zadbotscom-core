@@ -923,6 +923,23 @@ async fn execute_command(
                         "Demo resting LIMIT GTC canceled".to_string(),
                     )
                     .await;
+                } else {
+                    // Order is not in in-memory `demo_book` (e.g. after a transporter restart).
+                    // Emit terminal CANCELED anyway so executor releases reserved_usdt & cleans Postgres.
+                    warn!(
+                        "🧪 [transporter:demo] CancelOrder for absent resting order {} ({}) — emitting reconciled CANCELED",
+                        client_order_id, symbol
+                    );
+                    publish_demo_terminal_status(
+                        &mut redis_conn,
+                        &cred_id,
+                        &symbol,
+                        &client_order_id,
+                        "BUY",
+                        "CANCELED",
+                        "Demo resting LIMIT GTC reconciled cancel".to_string(),
+                    )
+                    .await;
                 }
                 return;
             }
@@ -939,11 +956,43 @@ async fn execute_command(
                 let sig = hmac_sha256_hex(&cred.api_secret, &qs);
                 let url = format!("{}/api/v3/order?{}&signature={}", binance_rest_base(), qs, sig);
                 let http = egress.client_for(&cred_id);
-                let _ = http
+                if let Ok(resp) = http
                     .delete(&url)
                     .header("X-MBX-APIKEY", &cred.api_key)
                     .send()
-                    .await;
+                    .await
+                {
+                    if !resp.status().is_success() {
+                        if let Ok(body) = resp.text().await {
+                            // Binance -2011 = Unknown order sent (already canceled/expired on exchange)
+                            if body.contains("-2011") {
+                                warn!(
+                                    "⚠️ [transporter] CancelOrder {} {} returned -2011 (already gone) — emitting reconciled CANCELED",
+                                    pair, client_order_id
+                                );
+                                let ev = FillEvent {
+                                    v: WIRE_VERSION,
+                                    cred_id: cred_id.clone(),
+                                    exchange: exchange.clone(),
+                                    symbol: symbol.clone(),
+                                    client_order_id: client_order_id.clone(),
+                                    exchange_order_id: String::new(),
+                                    side: "BUY".to_string(),
+                                    status: "CANCELED".to_string(),
+                                    executed_price: 0.0,
+                                    gross_qty: 0.0,
+                                    net_qty: 0.0,
+                                    fee_usdt: 0.0,
+                                    error_msg: Some("Binance -2011 unknown order (reconciled cancel)".to_string()),
+                                    ts_ms: chrono::Utc::now().timestamp_millis(),
+                                };
+                                if let Ok(bytes) = encode_bin(&ev) {
+                                    xadd_bin(&mut redis_conn, STREAM_EXEC_FILLS, STREAM_EXEC_MAXLEN, &bytes).await;
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
