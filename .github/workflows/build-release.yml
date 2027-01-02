@@ -68,8 +68,11 @@ jobs:
         run: |
           ENDPOINT="${{ secrets.R2_ENDPOINT }}"
           BUCKET="${{ secrets.R2_RELEASES_BUCKET }}"
+          SHA="${{ steps.pkg.outputs.short_sha }}"
           aws s3 cp latest.tar.gz "s3://${BUCKET}/core/latest.tar.gz" --endpoint-url "$ENDPOINT"
           aws s3 cp manifest.json "s3://${BUCKET}/core/manifest.json" --endpoint-url "$ENDPOINT" --content-type application/json
+          aws s3 cp latest.tar.gz "s3://${BUCKET}/releases/core/${SHA}.tar.gz" --endpoint-url "$ENDPOINT"
+          aws s3 cp manifest.json "s3://${BUCKET}/releases/core/${SHA}.json" --endpoint-url "$ENDPOINT" --content-type application/json
 
       - name: Notify Dedicated Ops Telegram Bot
         env:
